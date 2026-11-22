@@ -1,172 +1,177 @@
-# Alreyada Sales & Delivery Operations — Project Status
+# Alreyada Operations — Project Status and Handover
 
-Audit date: 2026-11-22. This is a read-only audit; no production code, data, or deployments were changed.
+Updated: 2026-11-22. Source of truth: Plan Version 3 (Claude design artifact "Alreyada Operations Design"). The earlier read-only audit is in git history (commit `0212006`).
 
-## 1. Architecture
+## 1. Progress checklist
 
-| Layer | Location | Notes |
+| Stage | Status | Notes |
 |---|---|---|
-| Shopify app config | `shopify.app.toml` | Embedded app, client id `460e572f…`, API `2026-07`, `direct_api_mode = "online"` |
-| Admin UI (App Home extension) | `extensions/app-home/src/` | Preact + Polaris web components (`s-*`). Entry `AppHome.jsx` → routes `/` `HomePage.jsx`, `/delivery` `DeliveryPage.jsx`, `/employees` `EmployeePage.jsx`, `/settings` `SettingsPage.jsx` (placeholder) |
-| Backend | `delivery-api/src/index.js` (3,543 lines) | Cloudflare Worker `alreyada-delivery-api`. **Lines 1–1011 are commented-out legacy copies**; active code is lines 1012–3543 |
-| Database | Cloudflare D1 `alreyada-delivery-db` (`566ccefc-…`), binding `DB` | |
-| Worker config | `delivery-api/wrangler.jsonc` | Var `SHOPIFY_CLIENT_ID`; secrets `SHOPIFY_API_SECRET`, `TOKEN_ENCRYPTION_KEY` (Cloudflare) |
-| Other extensions (not part of this system) | `extensions/checkout-ui`, `cart-checkout-validation`, `discount-function`, `valu-price-transform`, `app-tools` | Pre-existing checkout/pricing extensions — leave untouched |
+| Repository and production audit | Completed | Baseline committed to git (`0212006`) |
+| Employee assignment display fix | Completed | Names captured at sign-in; admin can set names; fallbacks everywhere |
+| Phase 1 stock check, Phase 2 contact (regression) | Completed | Owner's Shopify test data confirmed in D1; the 90-test suite re-verified both phases |
+| Fulfillment engine backend (5 workflows) | Completed | `delivery-api/src/engine.js`, migration 006 |
+| Shopify note and tag sync | Completed, **preview mode** | Writing to Shopify waits for the Shipday check and the scope approval |
+| Branch Pickup Shopify fulfillment | Completed, **preview mode** | Same gates |
+| Arabic-first UI (My Work, Orders, Workspace, Delivery, Team, Settings) | Completed, deployed | Shopify app version `alreyada-checkout-app-20` |
+| Production deployment | Completed | D1 migration 006; Worker `4c00f0e1`; Shopify version 20 |
+| Shopify scope approval (reauthorization) | **Blocked: owner action** | Approve the permission prompt when opening the app |
+| Shipday behaviour check (notes, tags, delivery types) | **Blocked: owner action** | Needs the Shipday dashboard and a safe test order |
+| Bosta integration check | **Blocked: owner action** | Settings › Refresh produces an aggregate report I can read |
+| Live sync switch-on | Not started | Only after the two checks above |
+| End-to-end verification in Shopify Admin | **Blocked: owner action** | Needs a staff session; steps in §10 |
 
-The UI calls the Worker at `https://alreyada-delivery-api.alreadydeliveryeg.workers.dev` with `Authorization: Bearer <shopify.auth.idToken()>`.
+## 2. Architecture
 
-**The orders dashboard source is `HomePage.jsx`.** `DeliveryPage.jsx` is the Local Delivery admin workspace.
+```
+Shopify (system of record: orders, payment, note, tags, fulfillment, locations)
+  └─ App Home extension (Preact + Polaris) ── session token ──► Cloudflare Worker alreyada-delivery-api
+                                                                 ├─ index.js  (auth, employees, orders, workflow, routes/areas)
+                                                                 ├─ engine.js (fulfillment engine, sync, My Work, settings)
+                                                                 └─ cron */5  (retries live sync jobs)
+                                                                        │
+                                                                        ▼
+                                                                 D1 alreyada-delivery-db
+Shipday: imports Shopify orders itself; owns drivers (GDL, Express, VIP). Never called by the app.
+Bosta:   its own integration creates shipments; the app only reads tracking from Shopify fulfillments.
+Odoo:    out of scope. Sync is per channel, so a future channel needs no redesign.
+```
 
-## 2. Authentication flow
+UI source: `extensions/app-home/src/`
+- `AppHome.jsx`: navigation and routes
+- `pages/`: `MyWorkPage`, `OrdersPage`, `OrderWorkspace`, `DeliveryPage`, `EmployeePage` (Team), `SettingsPage`
+- `components/`: `common`, `DeliveryCalendar`
+- `lib/`: `api` (Worker client), `i18n` (Arabic/English labels and formatting)
 
-1. The UI gets a Shopify ID token through `shopify.auth.idToken()`.
-2. `verifyShopifyToken` checks the HS256 signature with `SHOPIFY_API_SECRET`, plus `exp`/`nbf`, `aud == client id`, `iss`/`dest` on the same `*.myshopify.com` host, and the presence of `sub`.
-3. `getEmployee` auto-registers unknown users as `pending` (`INSERT OR IGNORE`), loads the role, and updates `last_seen_at`.
-4. Authorization helpers:
-   - `requireActiveEmployee`: any active employee.
-   - `requirePermission(code)`: active employee whose role has `code` (`role_permissions`).
-5. Token exchange: `POST /api/auth/token-exchange` swaps the ID token for an **expiring offline token**. The token is encrypted with AES-256-GCM and stored in `shopify_tokens`. `refreshShopifyOfflineToken` refreshes with a 5-minute margin and uses compare-and-swap to stay safe under concurrency. Token values are never returned or logged.
+## 3. Workflows
 
-## 3. API endpoints (active)
+All orders share the sales front: **Claim → Stock check → Customer contact → Choose fulfillment** (stage `awaiting_shipping_method` → `in_fulfillment` → `completed` / `cancelled`).
 
-| Method | Path | Auth | Purpose |
+| Type | Statuses (`fulfillment_status`) | Who | Shopify effect |
 |---|---|---|---|
-| GET | `/health` | none | Health check |
-| POST | `/api/auth/token-exchange` | valid ID token | Store encrypted offline token |
-| GET | `/api/me` | valid ID token | Employee profile + permissions |
-| GET | `/api/admin/shopify-connection-test` | `employees.manage` | **Temporary** test endpoint (code comment says remove) |
-| GET | `/api/orders` | `orders.view` | Shopify orders (GraphQL via offline token) + D1 assignment info |
-| GET | `/api/orders/workflow?orderId=` | active employee | Read `sales_order_workflows` row |
-| POST | `/api/orders/workflow` | active employee | Save manual stock check (upsert) |
-| POST | `/api/orders/claim` | `orders.claim` | Claim unassigned order (`ON CONFLICT DO NOTHING`, returns 409 if already reserved) |
-| POST | `/api/orders/assign` | `orders.reassign` | Assign/reassign to an active **sales** employee |
-| GET | `/api/orders/assignees` | `orders.reassign` | Active sales employees |
-| GET/POST | `/api/admin/employees` | `employees.manage` | List / activate / suspend / set_role (guards the last admin) |
-| GET/POST | `/api/admin/routes` | `delivery.booking.manage` | List/create routes (creates the 7 weekday rows) |
-| GET/PUT | `/api/admin/routes/:id` | `delivery.booking.manage` | Route detail / update |
-| PUT | `/api/admin/routes/:id/areas` | `delivery.booking.manage` | Replace route-area assignments |
-| PUT | `/api/admin/routes/:id/schedule` | `delivery.schedule.manage` | Days/slots; deactivates rather than deletes, and blocks time changes on slots with bookings |
-| GET/POST | `/api/admin/areas` | `delivery.booking.manage` | List/create areas |
-| GET | `/api/governorates` | active employee | Governorates |
-| GET/POST | `/api/schedule`, `/api/admin/schedule` | active / `delivery.schedule.manage` | **Legacy** governorate-level schedule (`delivery_days`/`delivery_slots`) |
+| Branch Pickup | `pickup_branch_pending → pickup_preparing → pickup_ready → pickup_collected` | Sales picks the branch (stock checked at that location); branch staff of **that** branch mark ready and hand over with the scanner | Live mode: the fulfillment order moves to the branch (reservation); "ready" sends Shopify's pickup notice for pickup orders; handover creates a fulfillment with `notifyCustomer:false`. Unpaid is blocked; supervisor override needs a reason. |
+| Bosta | `bosta_address_pending → bosta_ready_to_ship → bosta_shipped → bosta_delivered / bosta_returned` | Sales confirms the address; warehouse packs; the Bosta integration ships | Tag only. Tracking is read from Shopify fulfillments; "shipped" requires tracking (no duplicate shipments). |
+| GDL Local | `gdl_booking_pending → gdl_booked → gdl_delivered / gdl_failed` | Sales offers dates and books; the Shipping Team records the outcome | Tags `fulfillment_gdl`, `route_<slug>`, `delivery_date_…`. Uses the existing capacity and validity triggers. |
+| Express | `express_pending → express_scheduled → express_packed → express_ready → express_delivered / express_failed` | Shipping Team sets the window and hands to a Shipday driver; warehouse packs | Tags `fulfillment_express`, `delivery_date_…` |
+| VIP Express | `vip_approved → vip_scheduled → vip_packed → vip_ready → vip_delivered / vip_failed` | Shipping Team; separate VIP queue, always first | Tags `fulfillment_vip_express`, `delivery_date_…`. No SLA (none approved). |
 
-**There are no booking endpoints.** Nothing reads available dates, creates bookings, or cancels them yet.
+**Type changes:**
+- Sales can change the type until hand-off; after that, only a supervisor. A reason is logged.
+- Leaving GDL cancels the booking and frees the capacity.
+- A change that crosses the Shipday boundary creates a manual **"Shipday action needed"** task for the Shipping Team.
+- **Late cancellation:** "Customer cancelled" after fulfillment has started releases the booking and removes the managed tags.
 
-## 4. D1 database (verified live on 2026-11-22)
+## 4. Shopify synchronization
 
-Tables: `governorates`, `governorate_aliases`, `delivery_days`, `delivery_slots` (legacy), `roles`, `permissions`, `role_permissions`, `employees`, `activity_logs`, `order_assignments`, `shopify_tokens`, `delivery_areas`, `delivery_routes`, `delivery_route_areas`, `delivery_route_days`, `delivery_route_slots`, `delivery_bookings`, `delivery_call_logs`, `delivery_booking_events`, `delivery_dispatches`, `sales_order_workflows`, `d1_migrations`.
+- **Managed tags:** only `fulfillment_*`, `delivery_date_YYYY-MM-DD`, `route_<slug>` and `pickup_branch_<slug>`.
+  - The app stores the desired state per order. Each sync reads the live tags, adds what is missing, and removes only tags the app itself applied earlier.
+  - Unrelated tags, and manually added look-alikes, are never removed.
+  - Retries are idempotent.
+- **Note:**
+  - The editor loads the live note.
+  - On save, the Worker re-reads it. If it changed meanwhile, nothing is written and both versions are shown.
+  - Clearing needs confirmation.
+  - The history is in `order_note_revisions`.
+- **Modes:** a preview/live switch per channel (tags, note, pickup fulfillment) in Settings. All three are **preview** now. Switching to live re-queues pending changes.
+- **Failures:**
+  - Backoff of 5 min → 6 h, up to 10 attempts, driven by the cron.
+  - A missing Shopify permission shows as `blocked`.
+  - Problems are listed in Settings, with a retry button.
+- **Payment:** never written. No payment mutation exists in the code.
 
-Triggers (present live): `trg_delivery_booking_validate_insert/update`, `trg_delivery_booking_capacity_insert/update`.
+## 5. Permissions (enforced in the Worker)
 
-Row counts: employees 1 (admin, active), roles 7, permissions 17, role_permissions 47, order_assignments 1, sales_order_workflows 2 (both `ready_to_contact`), delivery_routes 2 (`ALEX-20` cap 30, `gharabia` cap 20), delivery_areas 3, route_areas 4, route_slots 4 (Sun and Sat 09:00–12:00), bookings 0, call_logs 0, dispatches 0, activity_logs 17, shopify_tokens 1.
-
-Migration tracking: `d1_migrations` lists 001, 002 and 003 only. **004 was applied manually** (the table exists). `order_assignments` has **no migration file** in the repo; it exists only in the live DB and in `backup-before-production-fix.sql`.
-
-### Schema constraints that affect the roadmap
-
-`sales_order_workflows` (live CHECK constraints):
-- `contact_status ∈ {not_contacted, answered, no_answer, busy, wrong_number, customer_confirmed, customer_declined}`. The required outcomes "Call back later" and "Needs modification" are **not allowed**, and "Cancelled" only maps to `customer_declined`.
-- `shipping_method ∈ {NULL, standard_free, local_route}`. The handover's names (`standard` / `local_scheduled`) differ.
-- `stage ∈ {stock_check, ready_to_contact, customer_contacted, awaiting_customer_date, delivery_scheduled}`. There is no stage for cancelled, awaiting shipping choice, or standard shipping.
-- There are no columns for callback time, contacting employee, or contact timestamp.
-
-Other booking constraints:
-- `delivery_call_logs.booking_id` is `NOT NULL`, so the table is tied to an existing booking and **cannot hold pre-booking sales calls**.
-- `delivery_bookings` has `UNIQUE(shop_domain, shopify_order_id)`, so an order can have only one booking row ever. Rescheduling or re-booking after a cancel must `UPDATE` that row; the update triggers re-check validity and capacity.
-
-## 5. Role permissions (live)
-
-- **admin**: all 17
-- **supervisor**: employees.view, orders.view, orders.reassign, orders.sales_update, orders.inventory_update, transfers.manage, pickup.manage, delivery.schedule.view, delivery.booking.manage, dispatch.manage, activity_logs.view
-- **sales**: orders.view, orders.claim, orders.sales_update, delivery.schedule.view, delivery.booking.manage
-- **delivery_manager**: orders.view, delivery.schedule.view, delivery.schedule.manage, delivery.booking.manage, dispatch.manage
-- **warehouse**: orders.view, orders.inventory_update, transfers.manage
-- **branch_staff**: orders.view, orders.inventory_update, pickup.manage, transfers.manage
-- **driver**: driver.jobs.view, driver.jobs.update
-
-## 6. Deployment state
-
-- Wrangler 4.166.0, OAuth-logged-in. The login has access to **3 Cloudflare accounts** and `wrangler.jsonc` has no `account_id`.
-- The current production version is **`f8938631-2720-43ce-a183-d7acda27a099`** (2026-11-17 18:32 UTC). It is newer than `312c3aaa…` from the handover.
-- Local `src/index.js` was last modified 2026-11-17 18:11 UTC, before that deploy. Unauthenticated probes of every route return 401, and unknown routes return 404. Local source and production appear to match.
-- The App Home extension's deployed version was not verified (that needs Shopify CLI `app versions list`).
-
-## 7. Feature status
-
-| Feature | Status |
+| Action | Permission |
 |---|---|
-| Shopify auth, employee identity, pending registration | Implemented; owner-confirmed working |
-| Token exchange + encrypted offline tokens | Implemented |
-| Orders dashboard (search, filters, pagination, details) | Implemented; owner-confirmed |
-| Claim / assign / reassign | Implemented; owner-confirmed UI |
-| Employee management page | Implemented |
-| Routes / areas / route schedule admin | Implemented (`DeliveryPage.jsx`) |
-| Legacy governorate schedule | Implemented (kept for compatibility) |
-| Phase 1 manual stock check | Implemented; owner-confirmed (2 workflow rows live) |
-| Phase 2 customer contact | **Backend live** (DB + Worker `9525dc29`); UI extension not yet deployed (see §10) |
-| Phase 3 shipping method | Not implemented |
-| Phase 4 booking (availability, create, cancel) | DB and triggers exist; **no API or UI** |
-| Phase 5 Shopify tags/metafields | Not implemented. **Blocked by scopes**: the token has only `read_orders`, and `write_orders` is needed |
-| Phase 6 supervisor dashboard | Not implemented |
-| Delivery page tabs "Bookings", "Customer calls", "Dispatch" | "Coming soon" placeholders |
+| View orders, My Work | `orders.view` |
+| Claim | `orders.claim` |
+| Assign / reassign; override ownership; change type after hand-off; unpaid pickup override | `orders.reassign` (admin, supervisor) |
+| Stock check, contact, choose type, set branch, confirm Bosta address, edit note | `orders.sales_update`, own orders only (or `orders.reassign`) |
+| GDL book / reschedule / cancel | `delivery.booking.manage` (own order, or Shipping Team) |
+| Express/VIP window, ready for driver, delivered/failed, Shipday action | `dispatch.manage` (Shipping Team = `delivery_manager`) |
+| Pack (Bosta / Express / VIP) | `orders.inventory_update` or `dispatch.manage` |
+| Pickup ready / handover | `pickup.manage`, at the employee's own branch (`employees.branch_location_id`) |
+| Settings (sync switches, rates, branches) | `integrations.manage` (new, admin only) |
+| Employees | `employees.manage` |
 
-## 8. Bugs and risks
+Drivers have no app access; Shipday is their tool.
 
-1. **Workflow endpoints ignore permissions and ownership.** `GET/POST /api/orders/workflow` require only an active employee. Any role, including driver or warehouse, can save a stock check on any order, including orders assigned to someone else. The handover requires backend ownership enforcement.
-2. **The stock-check POST can regress later stages.** Re-saving forces `stage` back to `ready_to_contact`/`stock_check`. This is harmless now but will reset contact and shipping progress once those phases exist.
-3. **Workflow `orderId` is not format-validated.** Assignment endpoints require `gid://shopify/Order/<n>`; workflow endpoints accept any string up to 128 characters.
-4. **The "Dispatch – Assign deliveries to drivers" tab conflicts with the Shipday rule.** It is only a placeholder; it should be removed or relabelled so nobody builds it.
-5. **The temporary `/api/admin/shopify-connection-test` endpoint is still live** (admin-only, read-only).
-6. **There is no git history.** The repo has zero commits, so nothing can be rolled back.
-7. **`delivery-api/backup-before-production-fix.sql` is a full DB dump** (employee records and encrypted tokens) and **is not in `.gitignore`**. It must not be committed.
-8. Stray empty files (`(y)`, `shopify`, `type`, `delivery-api/node`, `npx`, `powershell`, `cloudflared`, `type`) were left by mistyped shell commands. They are harmless and safe to delete later.
-9. Migration 004 and `order_assignments` are not tracked in `d1_migrations`, so `wrangler d1 migrations apply` could try to re-run 004. It uses `IF NOT EXISTS`, so this is harmless, but tracking is inconsistent.
-10. The Wrangler login has access to 3 accounts and the config pins none. Add `account_id` to avoid deploying to the wrong account.
-11. There is only one employee (the admin), so the sales-role flows cannot be tested end to end until a sales employee is activated.
-12. CORS is `*`. This is acceptable because every endpoint needs a signed Shopify token, but it is noted.
+## 6. API (Worker)
 
-## 9. Recommended next steps
+- **Existing:**
+  - `/health`, `/api/auth/token-exchange` (now also captures the staff name/email via online token exchange; that token is never stored), `/api/me`
+  - `/api/orders` (new: `view=` and `workflow` enrichment), `/api/orders/workflow` (GET/POST), `/api/orders/workflow/contact`
+  - `/api/orders/claim`, `/api/orders/assign`, `/api/orders/assignees`
+  - `/api/admin/employees` (new actions `set_name`, `set_branch`), `/api/admin/routes*`, `/api/admin/areas`, `/api/governorates`, `/api/schedule`, `/api/admin/schedule`
+- **New:**
+  - `GET /api/orders/detail?orderId=`
+  - `POST /api/orders/fulfillment/type` `{orderId, type, reason?}`
+  - `POST /api/orders/fulfillment/action` `{orderId, action, …}`. Actions: `set_branch`, `mark_ready`, `handover`, `confirm_address`, `mark_shipped`, `refresh_tracking`, `mark_returned`, `book`, `cancel_booking`, `set_window`, `mark_packed`, `mark_ready_for_driver`, `mark_delivered`, `mark_failed`, `shipday_done`
+  - `GET /api/orders/fulfillment/stock`, `GET /api/orders/lookup?name=`
+  - `GET/POST /api/orders/note`
+  - `GET /api/delivery/availability | calendar | bookings`, `GET /api/branches`, `GET /api/my-work`
+  - `GET/POST /api/settings`, `POST /api/settings/rates/refresh`, `POST /api/settings/rates`, `POST /api/settings/branches/refresh`, `POST /api/settings/branches`, `POST /api/sync/retry`
+- **Removed:** the temporary `/api/admin/shopify-connection-test`.
 
-1. Make an initial git commit, after adding `backup-*.sql` to `.gitignore`.
-2. Phase 2 (customer contact) with an additive migration 005. Needs owner approval (see the chat for options).
-3. Fix the workflow authorization (permission plus ownership) and the stage regression together with Phase 2.
-4. Phase 3 and 4: shipping choice, then booking endpoints (availability, book, cancel/reschedule) that reuse the triggers.
-5. Phase 5: add `write_orders` scope (`shopify app deploy` plus merchant re-consent), then tags/metafields with retry logging.
-6. Phase 6: supervisor view. Phase 7: multi-role testing.
+## 7. Database (D1 `alreyada-delivery-db`)
 
-## 10. Phase 2 — Customer contact (2026-11-22, local only)
+- **Migration 006** (applied 2026-11-22):
+  - Rebuilt `sales_order_workflows` with superset constraints. All rows and values were preserved.
+  - Added fulfillment type/status, pickup, override, schedule window, tracking, Shipday action and `order_name` columns.
+  - New tables: `order_sync_jobs`, `order_note_revisions`, `shipping_rate_mappings`, `branch_settings`, `app_settings`.
+  - New permission `integrations.manage` (admin).
+  - A tracked `order_assignments` definition.
+- **Reused unchanged:** `delivery_bookings` and its four triggers, routes, areas, slots, `activity_logs`, `sales_contact_logs`, `order_assignments`.
+- **Backups (gitignored, in `delivery-api/`):** `backup-full-before-006.sql`, `backup-sales_order_workflows-before-006.sql`. Time Travel bookmark before 006: `00000091-00000000-0000512b-83a888b329f40444fbad92fb7edffd4c`. The 005 backups are also kept.
 
-Owner decisions: rebuild `sales_order_workflows` with superset CHECKs; enforce ownership (owner or `orders.reassign`).
+## 8. Deployment
 
-**Files changed**
-- `delivery-api/migrations/005_sales_customer_contact.sql` (new). Rebuilds `sales_order_workflows`. Every old value is still valid and rows, ids and timestamps are preserved. Adds `contact_attempts`, `last_contacted_by_employee_id`, `last_contacted_at`, `callback_at`, `shipping_method_set_by_employee_id`, `shipping_method_set_at`. Adds the new stages `awaiting_callback`, `needs_modification`, `awaiting_shipping_method`, `standard_shipping`, `cancelled`. Creates the `sales_contact_logs` history table.
-- `delivery-api/src/index.js`: the workflow routes moved into `handleSalesWorkflow`. New endpoint `POST /api/orders/workflow/contact`.
-- `extensions/app-home/src/pages/HomePage.jsx`: new Customer contact section (bilingual labels), callback picker, contact history and stage badge. The UI now hides stock and contact actions when the employee cannot work the order. Also fixes the display of D1 UTC timestamps, which were shown as local time.
-
-**API**
-- `GET /api/orders/workflow?orderId=gid` now requires `orders.view` and returns `{ workflow, contactLogs }`.
-- `POST /api/orders/workflow` (stock check) now requires `orders.sales_update` plus ownership, validates the gid format, no longer regresses later stages, and is locked once shipping is chosen or the order is cancelled.
-- `POST /api/orders/workflow/contact` takes `{ orderId, outcome, notes?, callbackAt? }`:
-
-| outcome | next stage | rules |
+| Component | How | Current |
 |---|---|---|
-| `customer_confirmed` | `awaiting_shipping_method` | clears callback |
-| `no_answer` | `awaiting_callback` | callback optional |
-| `callback` | `awaiting_callback` | callback required, future, ≤ 60 days |
-| `needs_modification` | `needs_modification` | notes required, callback optional |
-| `customer_cancelled` | `cancelled` | notes required; the Shopify order is not changed |
+| D1 migrations | Back up (`wrangler d1 export`), then `wrangler d1 execute alreyada-delivery-db --remote --file migrations/00X.sql` | 001–006 applied (004–006 via `execute`, so `d1_migrations` lists only 001–003) |
+| Worker | `cd delivery-api && wrangler deploy` | `4c00f0e1-7cd1-4e49-a530-31bbcff35fe1` (previous `9525dc29`), cron `*/5 * * * *` |
+| Shopify app (all extensions + scopes) | `npm run deploy` (project root) | `alreyada-checkout-app-20` |
 
-Contact is allowed only when stock is `available` and the stage is in {ready_to_contact, customer_contacted, awaiting_callback, needs_modification, awaiting_shipping_method, cancelled}. An optimistic-concurrency guard returns 409 if two people save at once. Each save writes `activity_logs` (`sales.contact`).
+- **Order:** migration → Worker → Shopify app. Each step is backward compatible.
+- **Rollback:**
+  - Worker: `wrangler rollback 9525dc29-767e-4802-95eb-511c38e5dbb1`.
+  - Database: `wrangler d1 time-travel restore alreyada-delivery-db --bookmark=<above>`. This loses data written since the bookmark.
+  - Shopify: release the previous version in the Partner Dashboard.
+- **Tooling note:** the cached global `npx` wrangler and the project's esbuild lack their Windows native binaries. Local D1, `--file` and `deploy` need a complete install, so run `npm i -D wrangler` in `delivery-api`.
 
-**Tests (local D1 plus a local Worker with a throwaway secret):** the migration preserved rows, old values stay valid, invalid values are rejected, FK check is clean, and 004 stays idempotent. All 22 endpoint tests passed (ownership, validation, transitions, history, no stage regression, Phase 1 unchanged). The stale-update guard was also verified.
+## 9. Testing done
 
-**Not yet done:** the production D1 migration, the Worker deploy and the Shopify extension deploy, all pending owner approval. Then a manual UI test in Shopify Admin.
+- **Local end-to-end** (D1 with migrations 001–006, a mock Shopify Admin API, 8 employees across all roles): **90/90 passed**, plus the cron-retry test. Coverage:
+  - Assignment names and claim conflict; Phase 2 regression
+  - GDL capacity, reschedule, cancel; tag add/replace/preserve; preview vs live; failure → retry
+  - Bosta no-duplicate rule; Express/VIP role gates and queues; Shipday tasks
+  - Pickup stock at branch, scanner, unpaid block and supervisor override, fulfillment move, `notifyCustomer:false`, idempotent retry, no payment mutations
+  - Note preview/live/conflict/clear/history; late cancellation; views; My Work per role; timeline
+- **Production checks:**
+  - Migration verified (rows, triggers, FK).
+  - Worker routes smoke-tested (401 for protected routes, 404 for the removed endpoint).
+  - Shopify version 20 released (app-home 35 KB compressed).
+- **Not yet done:** an authenticated end-to-end run in Shopify Admin (§10).
 
-**Production rollout (2026-11-22):**
-- Time Travel bookmark taken before the change: `00000084-00000000-0000512b-a0f94d5cff054ed0099f893843b9bc3d`.
-- Backups: `delivery-api/backup-sales_order_workflows-2026-11-22.sql` and `delivery-api/backup-full-before-005-2026-11-22.sql` (gitignored).
-- Migration 005 applied remotely. 2 rows (ids 1 and 4) preserved, FK check clean, booking triggers intact.
-- Worker deployed as version `9525dc29-767e-4802-95eb-511c38e5dbb1`; the previous version was `f8938631`.
-- Rollback: `wrangler rollback f8938631-2720-43ce-a183-d7acda27a099`. The old Worker still runs against the new schema.
-- Remaining: `npm run deploy` (Shopify app deploy) to publish the HomePage UI, then a manual test in Shopify Admin.
-- Tooling note: the cached `npx wrangler` lacks the Windows `workerd`/esbuild binaries, so `--file` and `deploy` crash with it. Install wrangler as a devDependency in `delivery-api`.
+## 10. Owner actions to finish
+
+1. **Approve the new permissions.** Open the app in Shopify Admin and approve the update prompt: `write_orders` plus read/write merchant-managed fulfillment orders. Reload once. The stored token then carries the new scopes.
+2. **Settings:**
+   1. Refresh locations, then enable the pickup branches and check their slugs.
+   2. Refresh rates from recent orders, then map each real rate to a type. This also saves an aggregate integration report (fulfillment services, tracking companies, delivery categories, top tags) in D1, which I can analyse.
+   3. Set the Shipday import categories once they are known.
+3. **Team:** set display names, roles and branches. Branch staff need a branch.
+4. **Shipday check:**
+   - In the Shipday dashboard, check: imported delivery types, whether the note goes to the driver, and any write-backs to Shopify.
+   - Run a safe test order (unpaid draft with the note "TEST ORDER, DO NOT DELIVER"). Add `fulfillment_gdl` and edit the note in Shopify, observe Shipday, then cancel the order.
+5. **Bosta check:** is a Bosta app installed, which orders does it pick up, and does tracking come back to the Shopify fulfillment?
+6. **Turn on live sync** per channel in Settings, only after steps 4–5. Then walk one test order through each of the five workflows.
+
+## 11. Known limitations
+
+- **Shipday:** the app does not see Shipday delivery status. The Shipping Team records delivered/failed, or the app picks it up from a Shopify fulfillment if Shipday writes one back.
+- **Order type and Shipday:** changing the type cannot change Shopify's checkout delivery method. Shipday follow-up is a manual task until Shipday is verified.
+- **Pickup "ready" email:** Shopify only sends it for orders placed with Shopify local pickup. Otherwise staff call the customer, and the UI says so.
+- **Bosta:** the app never creates Bosta shipments. Automatic creation depends on the existing Bosta integration (to verify).
+- **Old orders:** orders older than 60 days need `read_all_orders` (not requested).
+- **Area matching:** uses the city and address text. Sales chooses the area when it is unclear.
+- **Legacy data:** the governorate schedule API is kept for compatibility. Its UI tab is unused.
