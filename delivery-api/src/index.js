@@ -1,3 +1,4 @@
+import { createEngine, ENGINE_PATHS, testMockBase } from "./engine.js";
 
 // const corsHeaders = {
 //   "Access-Control-Allow-Origin": "*",
@@ -1157,14 +1158,7 @@ async function getEmployee(request, env) {
   const shop = new URL(claims.dest).hostname.toLowerCase();
   const shopifyUserId = String(claims.sub);
 
-  // Register first-time employees as pending.
-  await env.DB.prepare(`
-    INSERT OR IGNORE INTO employees
-      (shop_domain, shopify_user_id, status)
-    VALUES (?, ?, 'pending')
-  `).bind(shop, shopifyUserId).run();
-
-  const employee = await env.DB.prepare(`
+  const employeeQuery = `
     SELECT
       e.id,
       e.shop_domain,
@@ -1181,7 +1175,19 @@ async function getEmployee(request, env) {
     LEFT JOIN roles r ON r.id = e.role_id
     WHERE e.shop_domain = ? AND e.shopify_user_id = ?
     LIMIT 1
-  `).bind(shop, shopifyUserId).first();
+  `;
+
+  let employee = await env.DB.prepare(employeeQuery).bind(shop, shopifyUserId).first();
+
+  // Register first-time employees as pending (only when not already known).
+  if (!employee) {
+    await env.DB.prepare(`
+      INSERT OR IGNORE INTO employees
+        (shop_domain, shopify_user_id, status)
+      VALUES (?, ?, 'pending')
+    `).bind(shop, shopifyUserId).run();
+    employee = await env.DB.prepare(employeeQuery).bind(shop, shopifyUserId).first();
+  }
 
   if (!employee) return { error: "employee_not_found" };
 
@@ -1450,7 +1456,8 @@ async function handleEmployeeAdmin(request, env, auth) {
       }, 404);
     }
 
-    if (Number(target.id) === Number(auth.employee.id)) {
+    // Admins may rename themselves; status/role/branch changes on yourself stay blocked.
+    if (Number(target.id) === Number(auth.employee.id) && action !== "set_name") {
       return json({
         success: false,
         error: "You cannot manage your own account"
@@ -1572,10 +1579,35 @@ async function handleEmployeeAdmin(request, env, auth) {
         auth.employee.shop_domain
       ).run();
 
+    } else if (action === "set_name") {
+      const displayName = String(body.displayName || "").trim().slice(0, 120);
+      if (!displayName) {
+        return json({ success: false, error: "A display name is required" }, 400);
+      }
+      await env.DB.prepare(`
+        UPDATE employees SET display_name = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND shop_domain = ?
+      `).bind(displayName, employeeId, auth.employee.shop_domain).run();
+
+    } else if (action === "set_branch") {
+      const locationId = body.locationId == null || body.locationId === "" ? null : String(body.locationId);
+      if (locationId !== null) {
+        const branch = await env.DB.prepare(`
+          SELECT 1 FROM branch_settings WHERE shop_domain = ? AND location_id = ?
+        `).bind(auth.employee.shop_domain, locationId).first();
+        if (!branch) {
+          return json({ success: false, error: "Unknown branch. Refresh locations in Settings first." }, 400);
+        }
+      }
+      await env.DB.prepare(`
+        UPDATE employees SET branch_location_id = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND shop_domain = ?
+      `).bind(locationId, employeeId, auth.employee.shop_domain).run();
+
     } else {
       return json({
         success: false,
-        error: "action must be activate, suspend, or set_role"
+        error: "action must be activate, suspend, set_role, set_name or set_branch"
       }, 400);
     }
 
@@ -1583,7 +1615,9 @@ async function handleEmployeeAdmin(request, env, auth) {
       SELECT
         e.id,
         e.shopify_user_id,
+        e.display_name,
         e.status,
+        e.branch_location_id,
         r.code AS role_code
       FROM employees e
       LEFT JOIN roles r ON r.id = e.role_id
@@ -1598,7 +1632,9 @@ async function handleEmployeeAdmin(request, env, auth) {
       entityId: employeeId,
       before: {
         status: target.status,
-        role_code: target.role_code
+        role_code: target.role_code,
+        display_name: target.display_name,
+        branch_location_id: target.branch_location_id
       },
       after: updated
     });
@@ -1782,6 +1818,44 @@ async function exchangeShopifyIdToken(idToken, shop, env) {
   }
 
   return payload;
+}
+
+// Online token exchange used ONLY to read the signed-in staff member's identity
+// (associated_user). The online token is never stored, returned or logged.
+async function captureEmployeeIdentity(request, env, claims, shop) {
+  const employee = await env.DB.prepare(`
+    SELECT id, display_name, email FROM employees WHERE shop_domain = ? AND shopify_user_id = ?
+  `).bind(shop, String(claims.sub)).first();
+  if (!employee || (employee.display_name && employee.email)) return;
+
+  const idToken = request.headers.get("Authorization").replace(/^Bearer\s+/i, "").trim();
+  const response = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
+    body: new URLSearchParams({
+      client_id: SHOPIFY_CLIENT_ID,
+      client_secret: env.SHOPIFY_API_SECRET,
+      grant_type: TOKEN_EXCHANGE_GRANT,
+      subject_token: idToken,
+      subject_token_type: ID_TOKEN_TYPE,
+      requested_token_type: "urn:shopify:params:oauth:token-type:online-access-token",
+    }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`online token exchange ${response.status}`);
+  const user = payload.associated_user || {};
+  if (String(user.id || "") && String(user.id) !== String(claims.sub)) return;
+
+  const name = [user.first_name, user.last_name].map(v => String(v || "").trim()).filter(Boolean).join(" ").slice(0, 120) || null;
+  const email = user.email && user.email_verified !== false ? String(user.email).trim().slice(0, 200) : null;
+
+  await env.DB.prepare(`
+    UPDATE employees
+    SET display_name = CASE WHEN display_name IS NULL OR TRIM(display_name) = '' THEN ? ELSE display_name END,
+        email = CASE WHEN email IS NULL OR TRIM(email) = '' THEN ? ELSE email END,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).bind(name, email, employee.id).run();
 }
 
 async function refreshShopifyOfflineToken(shop, env) {
@@ -2028,6 +2102,27 @@ const ORDERS_QUERY = `#graphql
   }
 `;
 
+// Same order fields as ORDERS_QUERY, loaded by ID for D1-driven views.
+const ORDERS_BY_IDS_QUERY = `#graphql
+  query GetOrdersByIds($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on Order {
+        id
+        name
+        createdAt
+        sourceName
+        email
+        phone
+        displayFinancialStatus
+        displayFulfillmentStatus
+        totalPriceSet { shopMoney { amount currencyCode } }
+        shippingAddress { name address1 address2 city province zip phone }
+        lineItems(first: 10) { nodes { title quantity sku } }
+      }
+    }
+  }
+`;
+
 function buildWorkerOrdersQuery(params) {
   const parts = [];
 
@@ -2102,30 +2197,45 @@ async function handleOrders(request, env, auth) {
   }
 
   const shop = auth.employee.shop_domain;
-  const accessToken = await getShopifyAccessToken(shop, env);
+  const mockBase = testMockBase(env);
+  const accessToken = mockBase ? "local-test" : await getShopifyAccessToken(shop, env);
+
+  // Workflow views (callbacks, pickup, VIP...) come from D1, then load those orders
+  // from Shopify by ID. Without a view, the Shopify search path is unchanged.
+  const view = String(url.searchParams.get("view") || "");
+  let viewPage = null;
+  if (view && view !== "all") {
+    const page = /^\d{1,4}$/.test(after || "") ? Number(after) : 0;
+    viewPage = await engine.viewOrderIds(env, auth, view, page);
+    if (!viewPage) return json({ success: false, error: "Unknown view" }, 400);
+    viewPage.page = page;
+  }
 
   const response = await fetch(
-    `https://${shop}/admin/api/2026-07/graphql.json`,
+    `${mockBase || `https://${shop}`}/admin/api/2026-07/graphql.json`,
     {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-Shopify-Access-Token": accessToken,
       },
-      body: JSON.stringify({
-        query: ORDERS_QUERY,
-        variables: {
-          first,
-          after: after || null,
-          query: buildWorkerOrdersQuery(url.searchParams),
-        },
-      }),
+      body: JSON.stringify(viewPage
+        ? { query: ORDERS_BY_IDS_QUERY, variables: { ids: viewPage.ids } }
+        : {
+          query: ORDERS_QUERY,
+          variables: {
+            first,
+            after: after || null,
+            query: buildWorkerOrdersQuery(url.searchParams),
+          },
+        }),
     }
   );
 
   const payload = await response.json().catch(() => ({}));
 
-  if (!response.ok || payload.errors?.length || !payload.data?.orders) {
+  const okData = viewPage ? Array.isArray(payload.data?.nodes) : Boolean(payload.data?.orders);
+  if (!response.ok || payload.errors?.length || !okData) {
     console.error("Shopify orders request failed", {
       shop,
       status: response.status,
@@ -2138,7 +2248,16 @@ async function handleOrders(request, env, auth) {
     }, 502);
   }
 
-  const connection = payload.data.orders;
+  const connection = viewPage
+    ? {
+      nodes: payload.data.nodes.filter(Boolean),
+      pageInfo: {
+        hasNextPage: viewPage.hasNextPage,
+        hasPreviousPage: viewPage.page > 0,
+        endCursor: String(viewPage.page + 1),
+      },
+    }
+    : payload.data.orders;
   const orders = connection.nodes || [];
 
   // Fetch assignment owners for the current Shopify page.
@@ -2155,7 +2274,7 @@ async function handleOrders(request, env, auth) {
         oa.shopify_order_id,
         oa.assigned_employee_id,
         oa.assignment_method,
-        e.display_name AS employee_name
+        COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS employee_name
       FROM order_assignments oa
       JOIN employees e
         ON e.id = oa.assigned_employee_id
@@ -2182,9 +2301,12 @@ async function handleOrders(request, env, auth) {
     ])
   );
 
+  const workflowMap = await engine.workflowSummaries(env.DB, shop, orderIds);
+
   const enrichedOrders = orders.map(order => ({
     ...order,
     assignment: assignmentMap.get(order.id) || null,
+    workflow: workflowMap.get(order.id) || null,
   }));
 
   return json({
@@ -2366,7 +2488,7 @@ async function getOrderAssignment(db, shop, orderId) {
       oa.assignment_method,
       oa.assigned_at,
       oa.updated_at,
-      assigned.display_name AS employee_name
+      COALESCE(NULLIF(TRIM(assigned.display_name), ''), assigned.email, 'Employee #' || assigned.id) AS employee_name
     FROM order_assignments oa
     JOIN employees assigned
       ON assigned.id = oa.assigned_employee_id
@@ -2379,7 +2501,7 @@ async function getOrderAssignment(db, shop, orderId) {
 
 async function handleOrderAssignees(env, auth) {
   const result = await env.DB.prepare(`
-    SELECT e.id, e.display_name, e.email
+    SELECT e.id, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS display_name, e.email
     FROM employees e
     JOIN roles r ON r.id = e.role_id
     WHERE e.shop_domain = ?
@@ -3024,8 +3146,8 @@ async function loadSalesWorkflow(db, shop, orderId) {
   return await db.prepare(`
     SELECT
       w.*,
-      sc.display_name AS stock_checked_by_name,
-      lc.display_name AS last_contacted_by_name
+      COALESCE(NULLIF(TRIM(sc.display_name), ''), sc.email, CASE WHEN sc.id IS NOT NULL THEN 'Employee #' || sc.id END) AS stock_checked_by_name,
+      COALESCE(NULLIF(TRIM(lc.display_name), ''), lc.email, CASE WHEN lc.id IS NOT NULL THEN 'Employee #' || lc.id END) AS last_contacted_by_name
     FROM sales_order_workflows w
     LEFT JOIN employees sc ON sc.id = w.stock_checked_by_employee_id
     LEFT JOIN employees lc ON lc.id = w.last_contacted_by_employee_id
@@ -3038,7 +3160,7 @@ async function loadContactLogs(db, shop, orderId) {
   const result = await db.prepare(`
     SELECT
       l.id, l.outcome, l.notes, l.callback_at, l.stage_before, l.stage_after,
-      l.created_at, e.display_name AS employee_name
+      l.created_at, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS employee_name
     FROM sales_contact_logs l
     LEFT JOIN employees e ON e.id = l.employee_id
     WHERE l.shop_domain = ? AND l.shopify_order_id = ?
@@ -3181,7 +3303,9 @@ async function handleSalesWorkflow(request, env, auth, path) {
   if (!before || before.stock_status !== "available") {
     return json({ success: false, error: "Complete the stock check (all products available) before contacting the customer" }, 409);
   }
-  if (!CONTACT_ALLOWED_STAGES.has(before.stage)) {
+  // After fulfillment has started, the only contact outcome accepted is a cancellation.
+  const lateCancellation = before.stage === "in_fulfillment" && outcome === "customer_cancelled";
+  if (!CONTACT_ALLOWED_STAGES.has(before.stage) && !lateCancellation) {
     return json({ success: false, error: `Customer contact cannot be recorded at stage ${before.stage}` }, 409);
   }
 
@@ -3227,17 +3351,70 @@ async function handleSalesWorkflow(request, env, auth, path) {
     after: { stage: rule.stage, contact_status: outcome, contact_notes: notes, callback_at: callbackAt },
   });
 
-  return json({ success: true, message: "Customer contact saved", workflow, contactLogs });
+  // A cancellation releases any GDL capacity and removes the managed Shopify tags.
+  let sync = null;
+  if (outcome === "customer_cancelled") {
+    const booking = await env.DB.prepare(`
+      SELECT id, status FROM delivery_bookings WHERE shop_domain = ? AND shopify_order_id = ? AND status <> 'cancelled'
+    `).bind(shop, orderId).first();
+    if (booking) {
+      await env.DB.prepare(`UPDATE delivery_bookings SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(booking.id).run();
+      await env.DB.prepare(`
+        INSERT INTO delivery_booking_events (booking_id, actor_employee_id, event_type, before_json, after_json, metadata_json)
+        VALUES (?, ?, 'cancelled', ?, ?, ?)
+      `).bind(booking.id, auth.employee.id, JSON.stringify({ status: booking.status }), JSON.stringify({ status: "cancelled" }), JSON.stringify({ reason: "customer cancelled" })).run();
+    }
+    if (before.stage === "in_fulfillment") {
+      try { sync = await engine.syncTags(env, shop, orderId); } catch (error) { sync = { error: String(error?.message || error) }; }
+    }
+  }
+
+  return json({ success: true, message: "Customer contact saved", workflow, contactLogs, sync });
 }
 
 
+// Fulfillment engine (Plan Version 3). Reuses this Worker's auth, permission,
+// logging and Shopify token helpers.
+const engine = createEngine({
+  json,
+  logActivity,
+  getShopifyAccessToken,
+  hasPermission,
+  getOrderAssignment,
+  findGovernorate,
+  loadSalesWorkflow,
+  loadContactLogs,
+});
+
+
 export default {
+  // Cloudflare Cron Trigger: retries live Shopify sync jobs (notes, tags, pickup fulfillment).
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(engine.runScheduled(env).catch(error => {
+      console.error("Scheduled sync failed", String(error?.message || error).slice(0, 200));
+    }));
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
 
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: corsHeaders });
+    }
+
+    if (ENGINE_PATHS.has(path) && ["GET", "POST"].includes(request.method)) {
+      try {
+        const auth = await requireActiveEmployee(request, env);
+        if (auth.response) return auth.response;
+        return await engine.handle(request, env, auth, path, url);
+      } catch (error) {
+        console.error("Engine API error:", path, String(error?.message || error).slice(0, 300));
+        if (error?.code === "scope_missing") {
+          return json({ success: false, error: error.message, code: "scope_missing" }, 403);
+        }
+        return json({ success: false, error: "Internal server error" }, 500);
+      }
     }
 
     try {
@@ -3277,6 +3454,14 @@ export default {
         );
 
         await persistShopifyTokenPair(env.DB, shop, tokenResponse, env);
+
+        // Fill in the staff member's name/email when the employee record lacks them.
+        // Never blocks sign-in; the online token itself is discarded.
+        try {
+          await captureEmployeeIdentity(request, env, claims, shop);
+        } catch (identityError) {
+          console.error("Employee identity capture skipped", { shop, reason: String(identityError?.message || identityError).slice(0, 120) });
+        }
 
         return json({
           success: true,
@@ -3320,29 +3505,6 @@ export default {
         });
       }
 
-      // Temporary read-only Shopify Admin API connectivity test.
-      // Admin-only; remove after verification before production deployment.
-      if (
-        path === "/api/admin/shopify-connection-test" &&
-        request.method === "GET"
-      ) {
-        const auth = await requirePermission(
-          request,
-          env,
-          "employees.manage"
-        );
-
-        if (auth.response) return auth.response;
-
-        const shop = auth.employee.shop_domain;
-        const shopInfo = await testShopifyAdminConnection(shop, env);
-
-        return json({
-          success: true,
-          message: "Shopify Admin API connection is working",
-          shop: shopInfo,
-        });
-      }
 
       // Read Shopify orders with D1 assignment information.
       // All employees with orders.view can see assigned and unassigned orders.

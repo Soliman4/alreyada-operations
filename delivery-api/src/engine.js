@@ -1,0 +1,1722 @@
+// -----------------------------------------------------------------------------
+// Alreyada Fulfillment Engine (Plan Version 3)
+//
+// Responsibilities:
+//  - Five fulfillment workflows (pickup, bosta, gdl, express, vip_express)
+//  - GDL booking on the existing route/slot/capacity tables and triggers
+//  - Shopify synchronization of the order note and the four approved tag
+//    families, with preview/live modes and retry-safe desired-state jobs
+//  - Branch Pickup completion in Shopify (move fulfillment order, fulfill
+//    without customer email) - never touches payment status
+//  - My Work queues, order workspace detail, settings, sync health
+//
+// Never: create Shipday or Bosta orders, assign drivers, change payment
+// status, or touch Odoo (out of scope).
+// -----------------------------------------------------------------------------
+
+export const SHOPIFY_API_VERSION = "2026-07";
+
+export const FULFILLMENT_TYPES = ["pickup", "bosta", "gdl", "express", "vip_express"];
+
+const TYPE_START = {
+  pickup: "pickup_branch_pending",
+  bosta: "bosta_address_pending",
+  gdl: "gdl_booking_pending",
+  express: "express_pending",
+  vip_express: "vip_approved",
+};
+
+// Statuses after which Sales can no longer change the type (supervisors can).
+const HANDOFF_STATUSES = new Set([
+  "pickup_ready", "pickup_collected",
+  "bosta_ready_to_ship", "bosta_shipped", "bosta_delivered", "bosta_returned",
+  "gdl_booked", "gdl_delivered", "gdl_failed",
+  "express_ready", "express_delivered", "express_failed",
+  "vip_ready", "vip_delivered", "vip_failed",
+]);
+
+const FINAL_STATUSES = new Set([
+  "pickup_collected", "bosta_delivered", "gdl_delivered", "express_delivered", "vip_delivered",
+]);
+
+// Types whose drivers are managed in Shipday.
+const SHIPDAY_TYPES = new Set(["gdl", "express", "vip_express"]);
+
+const PAID_STATUSES = new Set(["PAID", "PARTIALLY_REFUNDED", "REFUNDED"]);
+
+const MANAGED_TAG_RE = /^(fulfillment_(pickup|bosta|gdl|express|vip_express)|delivery_date_\d{4}-\d{2}-\d{2}|route_[a-z0-9_]+|pickup_branch_[a-z0-9_]+)$/;
+
+const SETTINGS_DEFAULTS = {
+  "sync.tags.mode": "preview",
+  "sync.note.mode": "preview",
+  "sync.pickup.mode": "preview",
+  // Shopify delivery categories Shipday is assumed to import. Unverified until
+  // the Shipday check; admins can change it in Settings.
+  "shipday.import_categories": ["local"],
+};
+
+const ORDER_GID = /^gid:\/\/shopify\/Order\/\d+$/;
+const LOCATION_GID = /^gid:\/\/shopify\/Location\/\d+$/;
+
+// Local testing only: route Admin API calls to a mock on 127.0.0.1.
+// Requires both variables; production defines neither.
+export function testMockBase(env) {
+  const base = String(env?.TEST_SHOPIFY_MOCK_URL || "");
+  return env?.ALLOW_TEST_MOCK === "1" && /^http:\/\/127\.0\.0\.1:\d+$/.test(base) ? base : null;
+}
+
+export function slugify(value) {
+  return String(value || "")
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 30);
+}
+
+export function cairoDate(date = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(date);
+}
+
+function addDays(isoDate, days) {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function weekdayOf(isoDate) {
+  return new Date(`${isoDate}T00:00:00Z`).getUTCDay();
+}
+
+function validIsoDate(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+}
+
+function cleanText(value, max = 2000) {
+  if (value == null) return null;
+  const text = String(value).trim().slice(0, max);
+  return text || null;
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+export function desiredManagedTags(workflow, booking, branchSlug) {
+  const tags = [];
+  if (!workflow || !workflow.fulfillment_type || workflow.stage === "cancelled") return tags;
+  tags.push(`fulfillment_${workflow.fulfillment_type}`);
+  if (workflow.fulfillment_type === "gdl" && booking && booking.status !== "cancelled") {
+    tags.push(`delivery_date_${booking.delivery_date}`);
+    if (booking.route_code) tags.push(`route_${slugify(booking.route_code)}`);
+  }
+  if ((workflow.fulfillment_type === "express" || workflow.fulfillment_type === "vip_express") && workflow.scheduled_date) {
+    tags.push(`delivery_date_${workflow.scheduled_date}`);
+  }
+  if (workflow.fulfillment_type === "pickup" && branchSlug) {
+    tags.push(`pickup_branch_${branchSlug}`);
+  }
+  return tags.filter(tag => MANAGED_TAG_RE.test(tag));
+}
+
+// Pure diff used by the tag sync: only removes managed tags the app applied itself.
+export function diffManagedTags(currentTags, desired, applied) {
+  const current = new Set(currentTags);
+  const want = new Set(desired);
+  const add = desired.filter(tag => !current.has(tag));
+  const remove = (applied || []).filter(tag =>
+    MANAGED_TAG_RE.test(tag) && !want.has(tag) && current.has(tag)
+  );
+  return { add, remove };
+}
+
+export function createEngine(deps) {
+  const {
+    json, logActivity, getShopifyAccessToken, hasPermission, getOrderAssignment,
+    findGovernorate, loadSalesWorkflow, loadContactLogs,
+  } = deps;
+
+  // ---------------------------------------------------------------------------
+  // Shared helpers
+  // ---------------------------------------------------------------------------
+
+  async function permissionSet(db, employeeId) {
+    const result = await db.prepare(`
+      SELECT p.code FROM employees e
+      JOIN role_permissions rp ON rp.role_id = e.role_id
+      JOIN permissions p ON p.id = rp.permission_id
+      WHERE e.id = ? AND e.status = 'active'
+    `).bind(employeeId).all();
+    return new Set((result.results || []).map(row => row.code));
+  }
+
+  function forbidden(message = "Forbidden: insufficient permission") {
+    return json({ success: false, error: message }, 403);
+  }
+
+  async function shopifyGraphQL(env, shop, query, variables = {}) {
+    const mock = testMockBase(env);
+    const token = mock ? "local-test" : await getShopifyAccessToken(shop, env);
+    const response = await fetch(`${mock || `https://${shop}`}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": token },
+      body: JSON.stringify({ query, variables }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    const errors = payload.errors || [];
+    if (!response.ok || errors.length) {
+      const accessDenied = response.status === 403 || errors.some(e =>
+        e?.extensions?.code === "ACCESS_DENIED" || /access denied|required access/i.test(String(e?.message || ""))
+      );
+      const error = new Error(accessDenied
+        ? "Shopify permission missing for this action (app reauthorization pending)"
+        : `Shopify request failed (${response.status})`);
+      error.code = accessDenied ? "scope_missing" : "shopify_error";
+      error.details = errors.slice(0, 3).map(e => String(e?.message || "").slice(0, 200));
+      console.error("Shopify GraphQL error", { shop, status: response.status, code: error.code, details: error.details });
+      throw error;
+    }
+    return payload.data;
+  }
+
+  function userErrorsOf(result) {
+    return (result?.userErrors || []).map(e => e.message).filter(Boolean);
+  }
+
+  async function getSetting(db, shop, key) {
+    const row = await db.prepare(`SELECT value_json FROM app_settings WHERE shop_domain = ? AND key = ?`)
+      .bind(shop, key).first();
+    if (!row) return SETTINGS_DEFAULTS[key] ?? null;
+    try { return JSON.parse(row.value_json); } catch { return SETTINGS_DEFAULTS[key] ?? null; }
+  }
+
+  async function setSetting(db, shop, key, value, employeeId) {
+    await db.prepare(`
+      INSERT INTO app_settings (shop_domain, key, value_json, updated_by_employee_id, updated_at)
+      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(shop_domain, key) DO UPDATE SET
+        value_json = excluded.value_json,
+        updated_by_employee_id = excluded.updated_by_employee_id,
+        updated_at = CURRENT_TIMESTAMP
+    `).bind(shop, key, JSON.stringify(value), employeeId).run();
+  }
+
+  async function grantedScopes(db, shop) {
+    const row = await db.prepare(`SELECT scope FROM shopify_tokens WHERE shop_domain = ?`).bind(shop).first();
+    return new Set(String(row?.scope || "").split(",").map(s => s.trim()).filter(Boolean));
+  }
+
+  async function loadBooking(db, shop, orderId) {
+    return await db.prepare(`
+      SELECT b.*, r.code AS route_code, r.name_ar AS route_name_ar, r.name_en AS route_name_en,
+             s.start_time, s.end_time, a.name_ar AS area_name_ar, a.name_en AS area_name_en
+      FROM delivery_bookings b
+      JOIN delivery_routes r ON r.id = b.route_id
+      JOIN delivery_route_slots s ON s.id = b.route_slot_id
+      JOIN delivery_areas a ON a.id = b.area_id
+      WHERE b.shop_domain = ? AND b.shopify_order_id = ?
+      LIMIT 1
+    `).bind(shop, orderId).first();
+  }
+
+  async function loadBranch(db, shop, locationId) {
+    if (!locationId) return null;
+    return await db.prepare(`SELECT * FROM branch_settings WHERE shop_domain = ? AND location_id = ?`)
+      .bind(shop, locationId).first();
+  }
+
+  // Who may work an order: owner, or holders of orders.reassign.
+  async function ownsOrReassign(env, auth, perms, orderId) {
+    if (perms.has("orders.reassign")) return null;
+    const assignment = await getOrderAssignment(env.DB, auth.employee.shop_domain, orderId);
+    if (!assignment) return forbidden("Claim this order before working on it");
+    if (Number(assignment.assigned_employee_id) !== Number(auth.employee.id)) {
+      return forbidden(`This order is reserved by ${assignment.employee_name || "another employee"}`);
+    }
+    return null;
+  }
+
+  // Branch staff may act only on their own branch (admins/supervisors on any).
+  function branchAllowed(auth, perms, locationId) {
+    if (perms.has("orders.reassign")) return true;
+    return Boolean(locationId) && String(auth.employee.branch_location_id || "") === String(locationId);
+  }
+
+  async function updateWorkflow(db, workflow, fields, extraWhere = "") {
+    const keys = Object.keys(fields);
+    const sets = keys.map(key => `${key} = ?`).join(", ");
+    const result = await db.prepare(`
+      UPDATE sales_order_workflows
+      SET ${sets}, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND updated_at = ? ${extraWhere}
+    `).bind(...keys.map(key => fields[key]), workflow.id, workflow.updated_at).run();
+    return Number(result.meta?.changes || 0) === 1;
+  }
+
+  function conflict() {
+    return json({ success: false, error: "This order was updated by someone else. Reload and try again." }, 409);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shopify order reads
+  // ---------------------------------------------------------------------------
+
+  const ORDER_DETAIL_QUERY = `#graphql
+    query AlreyadaOrderDetail($id: ID!) {
+      order(id: $id) {
+        id name createdAt updatedAt note tags email phone cancelledAt sourceName
+        displayFinancialStatus displayFulfillmentStatus
+        totalPriceSet { shopMoney { amount currencyCode } }
+        shippingAddress { name address1 address2 city province provinceCode zip phone }
+        shippingLines(first: 5) { nodes { title code source carrierIdentifier deliveryCategory } }
+        lineItems(first: 50) { nodes { id title quantity sku variant { id inventoryItem { id } } } }
+        fulfillments(first: 10) { id status displayStatus createdAt trackingInfo(first: 3) { company number url } }
+      }
+    }
+  `;
+
+  const FULFILLMENT_ORDERS_QUERY = `#graphql
+    query AlreyadaFulfillmentOrders($id: ID!) {
+      order(id: $id) {
+        fulfillmentOrders(first: 10) {
+          nodes {
+            id status
+            deliveryMethod { methodType }
+            assignedLocation { location { id name } }
+            lineItems(first: 50) { nodes { id remainingQuantity totalQuantity } }
+          }
+        }
+      }
+    }
+  `;
+
+  async function fetchOrder(env, shop, orderId) {
+    const data = await shopifyGraphQL(env, shop, ORDER_DETAIL_QUERY, { id: orderId });
+    return data?.order || null;
+  }
+
+  async function fetchFulfillmentOrders(env, shop, orderId) {
+    const data = await shopifyGraphQL(env, shop, FULFILLMENT_ORDERS_QUERY, { id: orderId });
+    return data?.order?.fulfillmentOrders?.nodes || [];
+  }
+
+  function rateKeyOf(line) {
+    return [line?.title, line?.code, line?.source].map(v => String(v || "").trim().toLowerCase()).join("|");
+  }
+
+  async function suggestedTypeFor(db, shop, order) {
+    const line = order?.shippingLines?.nodes?.[0];
+    if (!line) return null;
+    const row = await db.prepare(`
+      SELECT fulfillment_type FROM shipping_rate_mappings WHERE shop_domain = ? AND rate_key = ?
+    `).bind(shop, rateKeyOf(line)).first();
+    return row?.fulfillment_type || null;
+  }
+
+  function trackingFromOrder(order) {
+    for (const fulfillment of order?.fulfillments || []) {
+      for (const info of fulfillment.trackingInfo || []) {
+        if (info?.number || info?.company) {
+          return { company: info.company || null, number: info.number || null, url: info.url || null, fulfillment };
+        }
+      }
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Synchronization (tags, note, pickup fulfillment)
+  // ---------------------------------------------------------------------------
+
+  async function computeDesiredTags(db, shop, orderId) {
+    const workflow = await db.prepare(`SELECT * FROM sales_order_workflows WHERE shop_domain = ? AND shopify_order_id = ?`)
+      .bind(shop, orderId).first();
+    const booking = workflow?.fulfillment_type === "gdl" ? await loadBooking(db, shop, orderId) : null;
+    const branch = workflow?.fulfillment_type === "pickup" ? await loadBranch(db, shop, workflow.pickup_location_id) : null;
+    return desiredManagedTags(workflow, booking, branch?.slug || null);
+  }
+
+  async function upsertJob(db, shop, orderId, channel, desired, mode) {
+    await db.prepare(`
+      INSERT INTO order_sync_jobs (shop_domain, shopify_order_id, channel, desired_json, mode, status, attempts, next_attempt_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, CURRENT_TIMESTAMP)
+      ON CONFLICT(shop_domain, shopify_order_id, channel) DO UPDATE SET
+        desired_json = excluded.desired_json,
+        mode = excluded.mode,
+        status = 'pending',
+        attempts = 0,
+        last_error = NULL,
+        next_attempt_at = NULL,
+        updated_at = CURRENT_TIMESTAMP
+    `).bind(shop, orderId, channel, JSON.stringify(desired), mode).run();
+    return await db.prepare(`SELECT * FROM order_sync_jobs WHERE shop_domain = ? AND shopify_order_id = ? AND channel = ?`)
+      .bind(shop, orderId, channel).first();
+  }
+
+  async function finishJob(db, job, fields) {
+    const keys = Object.keys(fields);
+    await db.prepare(`
+      UPDATE order_sync_jobs SET ${keys.map(k => `${k} = ?`).join(", ")}, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).bind(...keys.map(k => fields[k]), job.id).run();
+  }
+
+  function backoffIso(attempts) {
+    const minutes = Math.min(5 * 2 ** Math.max(0, attempts - 1), 360);
+    return new Date(Date.now() + minutes * 60000).toISOString();
+  }
+
+  async function failJob(db, job, error) {
+    const attempts = Number(job.attempts || 0) + 1;
+    const blocked = error?.code === "scope_missing";
+    await finishJob(db, job, {
+      status: blocked ? "blocked" : "failed",
+      attempts,
+      last_error: String(error?.message || error).slice(0, 500),
+      next_attempt_at: blocked || attempts >= 10 ? null : backoffIso(attempts),
+    });
+  }
+
+  async function processTagJob(env, job) {
+    const shop = job.shop_domain;
+    const desired = JSON.parse(job.desired_json || "[]");
+    const applied = JSON.parse(job.applied_json || "[]");
+    const data = await shopifyGraphQL(env, shop, `#graphql
+      query AlreyadaTags($id: ID!) { order(id: $id) { id tags } }
+    `, { id: job.shopify_order_id });
+    const current = data?.order?.tags || [];
+    const { add, remove } = diffManagedTags(current, desired, applied);
+
+    if (job.mode !== "live") {
+      await finishJob(env.DB, job, { status: "preview", preview_json: JSON.stringify({ add, remove, current_managed: current.filter(t => MANAGED_TAG_RE.test(t)) }), last_error: null });
+      return { mode: "preview", add, remove };
+    }
+
+    if (remove.length) {
+      const res = await shopifyGraphQL(env, shop, `#graphql
+        mutation AlreyadaTagsRemove($id: ID!, $tags: [String!]!) {
+          tagsRemove(id: $id, tags: $tags) { node { id } userErrors { field message } }
+        }
+      `, { id: job.shopify_order_id, tags: remove });
+      const errs = userErrorsOf(res?.tagsRemove);
+      if (errs.length) throw new Error(errs.join("; "));
+    }
+    if (add.length) {
+      const res = await shopifyGraphQL(env, shop, `#graphql
+        mutation AlreyadaTagsAdd($id: ID!, $tags: [String!]!) {
+          tagsAdd(id: $id, tags: $tags) { node { id } userErrors { field message } }
+        }
+      `, { id: job.shopify_order_id, tags: add });
+      const errs = userErrorsOf(res?.tagsAdd);
+      if (errs.length) throw new Error(errs.join("; "));
+    }
+    await finishJob(env.DB, job, {
+      status: "synced", applied_json: JSON.stringify(desired), preview_json: JSON.stringify({ add, remove }),
+      last_error: null, next_attempt_at: null, last_synced_at: nowIso(),
+    });
+    return { mode: "live", add, remove };
+  }
+
+  async function processNoteJob(env, job) {
+    const shop = job.shop_domain;
+    const desired = JSON.parse(job.desired_json || "{}");
+    const data = await shopifyGraphQL(env, shop, `#graphql
+      query AlreyadaNote($id: ID!) { order(id: $id) { id note } }
+    `, { id: job.shopify_order_id });
+    const current = data?.order?.note || "";
+    const base = desired.base ?? "";
+    const target = desired.note ?? "";
+
+    if (current === target) {
+      await finishJob(env.DB, job, { status: "synced", applied_json: JSON.stringify({ note: target }), last_error: null, next_attempt_at: null, last_synced_at: nowIso() });
+      if (desired.revisionId) await env.DB.prepare(`UPDATE order_note_revisions SET status = 'synced', synced_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(desired.revisionId).run();
+      return { mode: job.mode, status: "synced" };
+    }
+    if (current !== base) {
+      await finishJob(env.DB, job, { status: "conflict", last_error: "The Shopify note changed after the editor was opened", next_attempt_at: null, preview_json: JSON.stringify({ current }) });
+      if (desired.revisionId) await env.DB.prepare(`UPDATE order_note_revisions SET status = 'conflict', error = 'changed in Shopify' WHERE id = ?`).bind(desired.revisionId).run();
+      return { mode: job.mode, status: "conflict", current };
+    }
+    if (job.mode !== "live") {
+      await finishJob(env.DB, job, { status: "preview", preview_json: JSON.stringify({ from: current, to: target }), last_error: null });
+      if (desired.revisionId) await env.DB.prepare(`UPDATE order_note_revisions SET status = 'preview' WHERE id = ?`).bind(desired.revisionId).run();
+      return { mode: "preview", status: "preview" };
+    }
+    const res = await shopifyGraphQL(env, shop, `#graphql
+      mutation AlreyadaNoteUpdate($input: OrderInput!) {
+        orderUpdate(input: $input) { order { id note } userErrors { field message } }
+      }
+    `, { input: { id: job.shopify_order_id, note: target } });
+    const errs = userErrorsOf(res?.orderUpdate);
+    if (errs.length) throw new Error(errs.join("; "));
+    await finishJob(env.DB, job, { status: "synced", applied_json: JSON.stringify({ note: target }), last_error: null, next_attempt_at: null, last_synced_at: nowIso() });
+    if (desired.revisionId) await env.DB.prepare(`UPDATE order_note_revisions SET status = 'synced', synced_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(desired.revisionId).run();
+    return { mode: "live", status: "synced" };
+  }
+
+  // Branch Pickup completion in Shopify. Idempotent: reuses an existing fulfillment.
+  async function processFulfillmentJob(env, job) {
+    const shop = job.shop_domain;
+    const desired = JSON.parse(job.desired_json || "{}");
+    if (job.mode !== "live") {
+      await finishJob(env.DB, job, { status: "preview", preview_json: JSON.stringify({ action: "fulfill_at_branch", locationId: desired.locationId, notifyCustomer: false }), last_error: null });
+      return { mode: "preview" };
+    }
+    const fulfillmentOrders = await fetchFulfillmentOrders(env, shop, job.shopify_order_id);
+    let open = fulfillmentOrders.filter(fo => ["OPEN", "IN_PROGRESS", "SCHEDULED"].includes(fo.status) &&
+      (fo.lineItems?.nodes || []).some(li => Number(li.remainingQuantity) > 0));
+
+    if (!open.length) {
+      const order = await fetchOrder(env, shop, job.shopify_order_id);
+      const existing = (order?.fulfillments || []).find(f => f.status === "SUCCESS");
+      await finishJob(env.DB, job, { status: "synced", applied_json: JSON.stringify({ fulfillmentId: existing?.id || null, reused: true }), last_error: null, next_attempt_at: null, last_synced_at: nowIso() });
+      if (existing?.id) {
+        await env.DB.prepare(`UPDATE sales_order_workflows SET shopify_fulfillment_id = ? WHERE shop_domain = ? AND shopify_order_id = ?`)
+          .bind(existing.id, shop, job.shopify_order_id).run();
+      }
+      return { mode: "live", reused: true };
+    }
+
+    // Move fulfillment orders to the branch so inventory leaves the right location.
+    const moved = [];
+    for (const fo of open) {
+      if (fo.assignedLocation?.location?.id === desired.locationId) { moved.push(fo.id); continue; }
+      const res = await shopifyGraphQL(env, shop, `#graphql
+        mutation AlreyadaFoMove($id: ID!, $newLocationId: ID!) {
+          fulfillmentOrderMove(id: $id, newLocationId: $newLocationId) {
+            movedFulfillmentOrder { id assignedLocation { location { id } } }
+            userErrors { field message }
+          }
+        }
+      `, { id: fo.id, newLocationId: desired.locationId });
+      const errs = userErrorsOf(res?.fulfillmentOrderMove);
+      if (errs.length) throw new Error(`Could not move the order to the branch: ${errs.join("; ")}`);
+      moved.push(res.fulfillmentOrderMove.movedFulfillmentOrder?.id || fo.id);
+    }
+
+    const res = await shopifyGraphQL(env, shop, `#graphql
+      mutation AlreyadaFulfill($fulfillment: FulfillmentInput!) {
+        fulfillmentCreate(fulfillment: $fulfillment) {
+          fulfillment { id status }
+          userErrors { field message }
+        }
+      }
+    `, { fulfillment: { notifyCustomer: false, lineItemsByFulfillmentOrder: moved.map(id => ({ fulfillmentOrderId: id })) } });
+    const errs = userErrorsOf(res?.fulfillmentCreate);
+    if (errs.length) throw new Error(errs.join("; "));
+    const fulfillmentId = res?.fulfillmentCreate?.fulfillment?.id || null;
+    await env.DB.prepare(`UPDATE sales_order_workflows SET shopify_fulfillment_id = ? WHERE shop_domain = ? AND shopify_order_id = ?`)
+      .bind(fulfillmentId, shop, job.shopify_order_id).run();
+    await finishJob(env.DB, job, { status: "synced", applied_json: JSON.stringify({ fulfillmentId }), last_error: null, next_attempt_at: null, last_synced_at: nowIso() });
+    return { mode: "live", fulfillmentId };
+  }
+
+  async function processJob(env, job) {
+    try {
+      if (job.channel === "shopify_tags") return await processTagJob(env, job);
+      if (job.channel === "shopify_note") return await processNoteJob(env, job);
+      if (job.channel === "shopify_fulfillment") return await processFulfillmentJob(env, job);
+      return null;
+    } catch (error) {
+      await failJob(env.DB, job, error);
+      return { error: String(error?.message || error), code: error?.code || null };
+    }
+  }
+
+  async function syncTags(env, shop, orderId) {
+    const desired = await computeDesiredTags(env.DB, shop, orderId);
+    const mode = (await getSetting(env.DB, shop, "sync.tags.mode")) === "live" ? "live" : "preview";
+    const job = await upsertJob(env.DB, shop, orderId, "shopify_tags", desired, mode);
+    return { desired, result: await processJob(env, job) };
+  }
+
+  async function runScheduled(env) {
+    const due = await env.DB.prepare(`
+      SELECT * FROM order_sync_jobs
+      WHERE mode = 'live' AND status IN ('pending', 'failed')
+        AND attempts < 10
+        AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+      ORDER BY updated_at ASC
+      LIMIT 20
+    `).bind(nowIso()).all();
+    let processed = 0;
+    for (const job of due.results || []) {
+      await processJob(env, job);
+      processed++;
+    }
+    return processed;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Order workspace detail + timeline
+  // ---------------------------------------------------------------------------
+
+  async function buildTimeline(db, shop, orderId, bookingId) {
+    const [activity, notes, bookingEvents] = await Promise.all([
+      db.prepare(`
+        SELECT l.id, l.action, l.before_json, l.after_json, l.metadata_json, l.created_at,
+               COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS actor_name
+        FROM activity_logs l LEFT JOIN employees e ON e.id = l.actor_employee_id
+        WHERE l.shop_domain = ? AND l.entity_type = 'shopify_order' AND l.entity_id = ?
+        ORDER BY l.created_at DESC, l.id DESC LIMIT 100
+      `).bind(shop, orderId).all(),
+      db.prepare(`
+        SELECT r.id, r.status, r.created_at, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS actor_name
+        FROM order_note_revisions r LEFT JOIN employees e ON e.id = r.employee_id
+        WHERE r.shop_domain = ? AND r.shopify_order_id = ?
+        ORDER BY r.created_at DESC LIMIT 20
+      `).bind(shop, orderId).all(),
+      bookingId ? db.prepare(`
+        SELECT ev.id, ev.event_type, ev.after_json, ev.created_at, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS actor_name
+        FROM delivery_booking_events ev LEFT JOIN employees e ON e.id = ev.actor_employee_id
+        WHERE ev.booking_id = ? ORDER BY ev.created_at DESC LIMIT 30
+      `).bind(bookingId).all() : Promise.resolve({ results: [] }),
+    ]);
+    const parse = text => { try { return text ? JSON.parse(text) : null; } catch { return null; } };
+    const items = [
+      ...(activity.results || []).map(row => ({
+        kind: "activity", action: row.action, at: row.created_at, actor: row.actor_name || null,
+        after: parse(row.after_json), metadata: parse(row.metadata_json),
+      })),
+      ...(notes.results || []).map(row => ({ kind: "note", action: `note.${row.status}`, at: row.created_at, actor: row.actor_name || null })),
+      ...(bookingEvents.results || []).map(row => ({ kind: "booking", action: `booking.${row.event_type}`, at: row.created_at, actor: row.actor_name || null, after: parse(row.after_json) })),
+    ];
+    items.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+    return items.slice(0, 120);
+  }
+
+  async function syncState(db, shop, orderId) {
+    const rows = await db.prepare(`
+      SELECT channel, mode, status, desired_json, applied_json, preview_json, attempts, last_error, last_synced_at, updated_at
+      FROM order_sync_jobs WHERE shop_domain = ? AND shopify_order_id = ?
+    `).bind(shop, orderId).all();
+    const out = {};
+    for (const row of rows.results || []) {
+      out[row.channel] = {
+        mode: row.mode, status: row.status, attempts: row.attempts, lastError: row.last_error,
+        lastSyncedAt: row.last_synced_at, updatedAt: row.updated_at,
+        desired: safeParse(row.desired_json), applied: safeParse(row.applied_json), preview: safeParse(row.preview_json),
+      };
+    }
+    return out;
+  }
+
+  function safeParse(text) { try { return text ? JSON.parse(text) : null; } catch { return null; } }
+
+  async function handleDetail(env, auth, perms, url) {
+    const shop = auth.employee.shop_domain;
+    const orderId = String(url.searchParams.get("orderId") || "");
+    if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
+
+    const order = await fetchOrder(env, shop, orderId);
+    if (!order) return json({ success: false, error: "Order not found in Shopify" }, 404);
+
+    // Keep the order name on the workflow row for D1-driven queues.
+    await env.DB.prepare(`
+      UPDATE sales_order_workflows SET order_name = ? WHERE shop_domain = ? AND shopify_order_id = ? AND (order_name IS NULL OR order_name <> ?)
+    `).bind(order.name, shop, orderId, order.name).run();
+
+    const [workflow, contactLogs, assignment, booking, suggestedType, sync, scopes, modes] = await Promise.all([
+      loadSalesWorkflow(env.DB, shop, orderId),
+      loadContactLogs(env.DB, shop, orderId),
+      getOrderAssignment(env.DB, shop, orderId),
+      loadBooking(env.DB, shop, orderId),
+      suggestedTypeFor(env.DB, shop, order),
+      syncState(env.DB, shop, orderId),
+      grantedScopes(env.DB, shop),
+      Promise.all(["sync.tags.mode", "sync.note.mode", "sync.pickup.mode"].map(k => getSetting(env.DB, shop, k))),
+    ]);
+    const branch = workflow?.pickup_location_id ? await loadBranch(env.DB, shop, workflow.pickup_location_id) : null;
+    const timeline = await buildTimeline(env.DB, shop, orderId, booking?.id || null);
+    const desiredTags = desiredManagedTags(workflow, booking, branch?.slug || null);
+    const isMine = assignment && Number(assignment.assigned_employee_id) === Number(auth.employee.id);
+
+    return json({
+      success: true,
+      order,
+      workflow: workflow || null,
+      assignment: assignment ? { ...assignment, isAssignedToMe: Boolean(isMine) } : null,
+      contactLogs,
+      booking: booking || null,
+      branch: branch || null,
+      suggestedType,
+      tracking: trackingFromOrder(order),
+      tags: {
+        current: order.tags || [],
+        managedCurrent: (order.tags || []).filter(t => MANAGED_TAG_RE.test(t)),
+        desired: desiredTags,
+      },
+      sync,
+      modes: { tags: modes[0], note: modes[1], pickup: modes[2] },
+      scopes: {
+        writeOrders: scopes.has("write_orders"),
+        fulfillmentOrders: scopes.has("write_merchant_managed_fulfillment_orders"),
+      },
+      timeline,
+      permissions: Array.from(perms),
+      me: { id: auth.employee.id, branchLocationId: auth.employee.branch_location_id || null },
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fulfillment type + per-type actions
+  // ---------------------------------------------------------------------------
+
+  async function loadWorkflowRow(db, shop, orderId) {
+    return await db.prepare(`SELECT * FROM sales_order_workflows WHERE shop_domain = ? AND shopify_order_id = ?`)
+      .bind(shop, orderId).first();
+  }
+
+  function shipdayActionFor(type, checkoutCategory, importCategories) {
+    const imported = Boolean(checkoutCategory) && importCategories.includes(String(checkoutCategory).toLowerCase());
+    const needs = SHIPDAY_TYPES.has(type);
+    if (needs && !imported) return "add";
+    if (!needs && imported) return "remove";
+    return null;
+  }
+
+  async function cancelActiveBooking(env, auth, booking, reason) {
+    if (!booking || booking.status === "cancelled") return;
+    await env.DB.prepare(`UPDATE delivery_bookings SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .bind(booking.id).run();
+    await env.DB.prepare(`
+      INSERT INTO delivery_booking_events (booking_id, actor_employee_id, event_type, before_json, after_json, metadata_json)
+      VALUES (?, ?, 'cancelled', ?, ?, ?)
+    `).bind(booking.id, auth.employee.id, JSON.stringify({ status: booking.status }), JSON.stringify({ status: "cancelled" }), JSON.stringify({ reason })).run();
+  }
+
+  async function handleSetType(env, auth, perms, body) {
+    const shop = auth.employee.shop_domain;
+    const orderId = String(body.orderId || "");
+    const type = String(body.type || "");
+    const reason = cleanText(body.reason, 500);
+    if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
+    if (!FULFILLMENT_TYPES.includes(type)) return json({ success: false, error: "Unknown fulfillment type" }, 400);
+    if (!perms.has("orders.sales_update")) return forbidden();
+    const denied = await ownsOrReassign(env, auth, perms, orderId);
+    if (denied) return denied;
+
+    const workflow = await loadWorkflowRow(env.DB, shop, orderId);
+    if (!workflow || !["awaiting_shipping_method", "in_fulfillment"].includes(workflow.stage)) {
+      return json({ success: false, error: "The customer must confirm the order before choosing fulfillment" }, 409);
+    }
+    if (workflow.fulfillment_type === type) return json({ success: false, error: "This fulfillment type is already selected" }, 409);
+    if (workflow.fulfillment_status && FINAL_STATUSES.has(workflow.fulfillment_status)) {
+      return json({ success: false, error: "This order is already completed" }, 409);
+    }
+    if (workflow.fulfillment_status && HANDOFF_STATUSES.has(workflow.fulfillment_status) && !perms.has("orders.reassign")) {
+      return forbidden("Only a supervisor can change the type after hand-off");
+    }
+    if (workflow.fulfillment_type && !reason) {
+      return json({ success: false, error: "A reason is required when changing the fulfillment type" }, 400);
+    }
+
+    const order = await fetchOrder(env, shop, orderId);
+    const checkoutCategory = order?.shippingLines?.nodes?.[0]?.deliveryCategory || null;
+    const importCategories = await getSetting(env.DB, shop, "shipday.import_categories") || [];
+    const suggested = await suggestedTypeFor(env.DB, shop, order);
+    const shipdayAction = shipdayActionFor(type, checkoutCategory, importCategories);
+
+    const booking = await loadBooking(env.DB, shop, orderId);
+    if (workflow.fulfillment_type === "gdl" && booking) {
+      await cancelActiveBooking(env, auth, booking, `type changed to ${type}`);
+    }
+
+    const ok = await updateWorkflow(env.DB, workflow, {
+      order_name: order?.name || workflow.order_name,
+      fulfillment_type: type,
+      fulfillment_type_source: suggested === type && !workflow.fulfillment_type ? "checkout" : "sales",
+      fulfillment_status: TYPE_START[type],
+      fulfillment_updated_by_employee_id: auth.employee.id,
+      fulfillment_updated_at: nowIso(),
+      stage: "in_fulfillment",
+      pickup_location_id: type === "pickup" ? workflow.pickup_location_id : null,
+      scheduled_date: type === "express" || type === "vip_express" ? workflow.scheduled_date : null,
+      scheduled_window: type === "express" || type === "vip_express" ? workflow.scheduled_window : null,
+      shipday_action: shipdayAction,
+      shipday_action_reason: shipdayAction ? `type ${workflow.fulfillment_type || "none"} → ${type}; checkout category ${checkoutCategory || "unknown"}` : null,
+      shipday_action_done_by_employee_id: null,
+      shipday_action_done_at: null,
+    });
+    if (!ok) return conflict();
+
+    await logActivity(env.DB, {
+      shop, actorId: auth.employee.id, action: workflow.fulfillment_type ? "fulfillment.type_change" : "fulfillment.type_set",
+      entityType: "shopify_order", entityId: orderId,
+      before: { type: workflow.fulfillment_type, status: workflow.fulfillment_status },
+      after: { type, status: TYPE_START[type], shipday_action: shipdayAction },
+      metadata: { reason, suggested },
+    });
+    const sync = await syncTags(env, shop, orderId);
+    return json({ success: true, message: "Fulfillment type saved", workflow: await loadSalesWorkflow(env.DB, shop, orderId), sync });
+  }
+
+  // Transition table: action -> { types, from, to, permission(s), owner?, branch? }
+  const ACTIONS = {
+    // Branch Pickup
+    set_branch: { types: ["pickup"], from: ["pickup_branch_pending", "pickup_preparing"], to: "pickup_preparing", perms: ["orders.sales_update", "orders.reassign"], owner: true },
+    mark_ready: { types: ["pickup"], from: ["pickup_preparing"], to: "pickup_ready", perms: ["pickup.manage"], branch: true },
+    handover: { types: ["pickup"], from: ["pickup_ready"], to: "pickup_collected", perms: ["pickup.manage"], branch: true },
+    // Bosta
+    confirm_address: { types: ["bosta"], from: ["bosta_address_pending"], to: "bosta_ready_to_ship", perms: ["orders.sales_update", "orders.reassign"], owner: true },
+    mark_shipped: { types: ["bosta"], from: ["bosta_ready_to_ship"], to: "bosta_shipped", perms: ["orders.inventory_update", "dispatch.manage"] },
+    mark_returned: { types: ["bosta"], from: ["bosta_shipped", "bosta_ready_to_ship"], to: "bosta_returned", perms: ["orders.inventory_update", "dispatch.manage"], reason: true },
+    // GDL
+    book: { types: ["gdl"], from: ["gdl_booking_pending", "gdl_booked"], to: "gdl_booked", perms: ["delivery.booking.manage"], owner: true },
+    cancel_booking: { types: ["gdl"], from: ["gdl_booked"], to: "gdl_booking_pending", perms: ["delivery.booking.manage"], owner: true, reason: true },
+    // Express / VIP
+    set_window: { types: ["express", "vip_express"], from: ["express_pending", "express_scheduled", "vip_approved", "vip_scheduled"], to: null, perms: ["dispatch.manage"] },
+    mark_packed: { types: ["express", "vip_express"], from: ["express_scheduled", "vip_scheduled"], to: null, perms: ["dispatch.manage", "orders.inventory_update"] },
+    mark_ready_for_driver: { types: ["express", "vip_express"], from: ["express_packed", "vip_packed"], to: null, perms: ["dispatch.manage"] },
+    // Delivery outcome (Shipday-delivered types) - recorded by the Shipping Team
+    mark_delivered: { types: ["gdl", "express", "vip_express", "bosta"], from: ["gdl_booked", "express_ready", "vip_ready", "bosta_shipped"], to: null, perms: ["dispatch.manage", "orders.reassign"] },
+    mark_failed: { types: ["gdl", "express", "vip_express"], from: ["gdl_booked", "express_ready", "vip_ready"], to: null, perms: ["dispatch.manage", "orders.reassign"], reason: true },
+    // Shipday follow-up confirmation
+    shipday_done: { types: FULFILLMENT_TYPES, from: null, to: undefined, perms: ["dispatch.manage", "orders.reassign"] },
+    // Read tracking from Shopify fulfillments (Bosta etc.)
+    refresh_tracking: { types: FULFILLMENT_TYPES, from: null, to: undefined, perms: ["orders.view"] },
+  };
+
+  function typedStatus(type, base) {
+    const prefix = type === "vip_express" ? "vip" : type;
+    return `${prefix}_${base}`;
+  }
+
+  async function handleAction(env, auth, perms, body) {
+    const shop = auth.employee.shop_domain;
+    const orderId = String(body.orderId || "");
+    const action = String(body.action || "");
+    const spec = ACTIONS[action];
+    if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
+    if (!spec) return json({ success: false, error: "Unknown action" }, 400);
+    if (!spec.perms.some(code => perms.has(code))) return forbidden();
+
+    const workflow = await loadWorkflowRow(env.DB, shop, orderId);
+    if (!workflow || workflow.stage === "cancelled") return json({ success: false, error: "This order has no active fulfillment" }, 409);
+    if (!spec.types.includes(workflow.fulfillment_type)) return json({ success: false, error: "This action does not apply to the order's fulfillment type" }, 409);
+    if (spec.from && !spec.from.includes(workflow.fulfillment_status)) {
+      return json({ success: false, error: `This action is not available at status ${workflow.fulfillment_status}` }, 409);
+    }
+    if (spec.owner && !perms.has("orders.reassign")) {
+      const denied = await ownsOrReassign(env, auth, perms, orderId);
+      if (denied && !(action === "book" || action === "cancel_booking") ) return denied;
+      // Shipping Team (dispatch.manage) may also manage GDL bookings without owning the order.
+      if (denied && !perms.has("dispatch.manage")) return denied;
+    }
+    const reason = cleanText(body.reason, 500);
+    if (spec.reason && !reason) return json({ success: false, error: "A reason is required" }, 400);
+
+    const fields = {};
+    let message = "Saved";
+    let extra = {};
+    let nextStatus = spec.to;
+
+    switch (action) {
+      case "set_branch": {
+        const locationId = String(body.locationId || "");
+        if (!LOCATION_GID.test(locationId)) return json({ success: false, error: "Choose a branch" }, 400);
+        const branch = await loadBranch(env.DB, shop, locationId);
+        if (!branch || !branch.pickup_enabled) return json({ success: false, error: "This location is not enabled as a pickup branch in Settings" }, 400);
+        fields.pickup_location_id = locationId;
+        message = "Branch saved";
+        // Reserve stock at the branch by moving the fulfillment order (live mode only).
+        if ((await getSetting(env.DB, shop, "sync.pickup.mode")) === "live") {
+          try {
+            const fos = await fetchFulfillmentOrders(env, shop, orderId);
+            for (const fo of fos.filter(f => ["OPEN", "SCHEDULED"].includes(f.status))) {
+              if (fo.assignedLocation?.location?.id === locationId) continue;
+              const res = await shopifyGraphQL(env, shop, `#graphql
+                mutation AlreyadaFoMove($id: ID!, $newLocationId: ID!) {
+                  fulfillmentOrderMove(id: $id, newLocationId: $newLocationId) {
+                    movedFulfillmentOrder { id } userErrors { field message }
+                  }
+                }
+              `, { id: fo.id, newLocationId: locationId });
+              const errs = userErrorsOf(res?.fulfillmentOrderMove);
+              if (errs.length) throw new Error(errs.join("; "));
+            }
+            extra.reservation = "moved";
+          } catch (error) {
+            extra.reservation = "failed";
+            extra.reservationError = String(error?.message || error);
+          }
+        } else {
+          extra.reservation = "preview";
+        }
+        break;
+      }
+      case "mark_ready": {
+        if (!branchAllowed(auth, perms, workflow.pickup_location_id)) return forbidden("This order belongs to another branch");
+        fields.pickup_ready_at = nowIso();
+        message = "Marked ready for pickup";
+        if ((await getSetting(env.DB, shop, "sync.pickup.mode")) === "live") {
+          try {
+            const fos = await fetchFulfillmentOrders(env, shop, orderId);
+            const pickupFos = fos.filter(f => f.deliveryMethod?.methodType === "PICK_UP" && ["OPEN", "IN_PROGRESS"].includes(f.status));
+            if (pickupFos.length) {
+              const res = await shopifyGraphQL(env, shop, `#graphql
+                mutation AlreyadaReady($input: FulfillmentOrderLineItemsPreparedForPickupInput!) {
+                  fulfillmentOrderLineItemsPreparedForPickup(input: $input) { userErrors { field message } }
+                }
+              `, { input: { lineItemsByFulfillmentOrder: pickupFos.map(f => ({ fulfillmentOrderId: f.id })) } });
+              const errs = userErrorsOf(res?.fulfillmentOrderLineItemsPreparedForPickup);
+              if (errs.length) throw new Error(errs.join("; "));
+              extra.customerNotified = "shopify";
+            } else {
+              extra.customerNotified = "manual";
+              extra.notice = "The order was not placed as a Shopify pickup order, so Shopify cannot send the 'ready for pickup' message. Call the customer.";
+            }
+          } catch (error) {
+            extra.customerNotified = "failed";
+            extra.notice = `Shopify could not mark the order ready: ${String(error?.message || error)}. Call the customer.`;
+          }
+        } else {
+          extra.customerNotified = "preview";
+          extra.notice = "Preview mode: no Shopify message was sent. Call the customer.";
+        }
+        break;
+      }
+      case "handover": {
+        if (!branchAllowed(auth, perms, workflow.pickup_location_id)) return forbidden("This order belongs to another branch");
+        const order = await fetchOrder(env, shop, orderId);
+        const scanned = String(body.scannedName || "").trim().replace(/^#/, "");
+        if (!scanned || scanned !== String(order?.name || "").replace(/^#/, "")) {
+          return json({ success: false, error: "The scanned order number does not match this order" }, 400);
+        }
+        const paid = PAID_STATUSES.has(order?.displayFinancialStatus);
+        if (!paid) {
+          const overrideReason = cleanText(body.overrideReason, 500);
+          if (!overrideReason) {
+            return json({ success: false, error: "Payment is not confirmed in Shopify. Collect payment first, or a supervisor must override with a reason.", code: "unpaid" }, 409);
+          }
+          if (!perms.has("orders.reassign")) return forbidden("Only a supervisor can override an unpaid pickup");
+          fields.payment_override_by_employee_id = auth.employee.id;
+          fields.payment_override_reason = overrideReason;
+          extra.paymentOverride = true;
+        }
+        fields.collected_by_employee_id = auth.employee.id;
+        fields.collected_at = nowIso();
+        fields.stage = "completed";
+        message = "Collection recorded";
+        break;
+      }
+      case "confirm_address":
+        message = "Address confirmed. Ready for packing and Bosta.";
+        break;
+      case "mark_shipped":
+      case "refresh_tracking": {
+        const order = await fetchOrder(env, shop, orderId);
+        const tracking = trackingFromOrder(order);
+        fields.tracking_checked_at = nowIso();
+        if (tracking) {
+          fields.tracking_company = tracking.company;
+          fields.tracking_number = tracking.number;
+          fields.tracking_url = tracking.url;
+          const display = String(tracking.fulfillment?.displayStatus || "");
+          if (workflow.fulfillment_type === "bosta" && workflow.fulfillment_status === "bosta_ready_to_ship") nextStatus = "bosta_shipped";
+          if (display === "DELIVERED" && !FINAL_STATUSES.has(workflow.fulfillment_status)) {
+            nextStatus = workflow.fulfillment_type === "bosta" ? "bosta_delivered" : typedStatus(workflow.fulfillment_type, "delivered");
+            fields.stage = "completed";
+          }
+        } else if (action === "mark_shipped") {
+          return json({ success: false, error: "No tracking found on the Shopify order yet. The Bosta integration adds it when the shipment is created." }, 409);
+        }
+        message = tracking ? "Tracking updated from Shopify" : "No tracking on the Shopify order yet";
+        extra.tracking = tracking ? { company: tracking.company, number: tracking.number, url: tracking.url } : null;
+        break;
+      }
+      case "mark_returned":
+        message = "Marked as returned";
+        break;
+      case "book":
+        return await handleBook(env, auth, workflow, body);
+      case "cancel_booking": {
+        const booking = await loadBooking(env.DB, shop, orderId);
+        await cancelActiveBooking(env, auth, booking, reason);
+        message = "Booking cancelled and capacity released";
+        break;
+      }
+      case "set_window": {
+        const date = String(body.date || "");
+        const window = cleanText(body.window, 40);
+        const today = cairoDate();
+        if (!validIsoDate(date) || date < today || date > addDays(today, 60)) return json({ success: false, error: "Choose a delivery date from today up to 60 days ahead" }, 400);
+        if (!window || !/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(window)) return json({ success: false, error: "Choose a delivery window like 14:00-17:00" }, 400);
+        fields.scheduled_date = date;
+        fields.scheduled_window = window;
+        nextStatus = typedStatus(workflow.fulfillment_type, "scheduled");
+        message = "Delivery window saved";
+        break;
+      }
+      case "mark_packed":
+        nextStatus = typedStatus(workflow.fulfillment_type, "packed");
+        message = "Marked as packed";
+        break;
+      case "mark_ready_for_driver":
+        nextStatus = typedStatus(workflow.fulfillment_type, "ready");
+        message = workflow.shipday_action === "add" && !workflow.shipday_action_done_at
+          ? "Ready for driver. This order may be missing in Shipday: add it there and confirm."
+          : "Ready for driver. Assign the driver in Shipday.";
+        break;
+      case "mark_delivered":
+        nextStatus = workflow.fulfillment_type === "bosta" ? "bosta_delivered" : typedStatus(workflow.fulfillment_type, "delivered");
+        fields.stage = "completed";
+        message = "Marked as delivered";
+        break;
+      case "mark_failed":
+        nextStatus = typedStatus(workflow.fulfillment_type, "failed");
+        message = "Marked as failed delivery";
+        break;
+      case "shipday_done":
+        if (!workflow.shipday_action) return json({ success: false, error: "No Shipday action is pending" }, 409);
+        fields.shipday_action_done_by_employee_id = auth.employee.id;
+        fields.shipday_action_done_at = nowIso();
+        message = "Shipday action confirmed";
+        break;
+      default:
+        return json({ success: false, error: "Unknown action" }, 400);
+    }
+
+    if (nextStatus) fields.fulfillment_status = nextStatus;
+    fields.fulfillment_updated_by_employee_id = auth.employee.id;
+    fields.fulfillment_updated_at = nowIso();
+    const ok = await updateWorkflow(env.DB, workflow, fields);
+    if (!ok) return conflict();
+
+    await logActivity(env.DB, {
+      shop, actorId: auth.employee.id, action: `fulfillment.${action}`,
+      entityType: "shopify_order", entityId: orderId,
+      before: { status: workflow.fulfillment_status },
+      after: { status: nextStatus || workflow.fulfillment_status, ...pick(fields, ["pickup_location_id", "scheduled_date", "scheduled_window", "tracking_number", "payment_override_reason"]) },
+      metadata: { reason, ...extra },
+    });
+
+    // Pickup completion in Shopify (preview or live), retry-safe.
+    if (action === "handover") {
+      const mode = (await getSetting(env.DB, shop, "sync.pickup.mode")) === "live" ? "live" : "preview";
+      const job = await upsertJob(env.DB, shop, orderId, "shopify_fulfillment", { locationId: workflow.pickup_location_id, notifyCustomer: false }, mode);
+      extra.fulfillment = await processJob(env, job);
+    }
+
+    const tagAffecting = ["set_branch", "cancel_booking", "set_window", "handover", "mark_delivered"].includes(action);
+    const sync = tagAffecting ? await syncTags(env, shop, orderId) : null;
+    return json({ success: true, message, workflow: await loadSalesWorkflow(env.DB, shop, orderId), result: extra, sync });
+  }
+
+  function pick(obj, keys) {
+    const out = {};
+    for (const key of keys) if (obj[key] !== undefined) out[key] = obj[key];
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // GDL: availability, booking, calendar
+  // ---------------------------------------------------------------------------
+
+  async function slotCounts(db, routeIds, fromDate, toDate) {
+    if (!routeIds.length) return new Map();
+    const placeholders = routeIds.map(() => "?").join(",");
+    const rows = await db.prepare(`
+      SELECT route_id, route_slot_id, delivery_date, COUNT(*) AS booked
+      FROM delivery_bookings
+      WHERE route_id IN (${placeholders}) AND delivery_date BETWEEN ? AND ? AND status <> 'cancelled'
+      GROUP BY route_id, route_slot_id, delivery_date
+    `).bind(...routeIds, fromDate, toDate).all();
+    return new Map((rows.results || []).map(r => [`${r.route_id}|${r.route_slot_id}|${r.delivery_date}`, Number(r.booked)]));
+  }
+
+  async function routeSchedules(db, shop, routeIds) {
+    if (!routeIds.length) return [];
+    const placeholders = routeIds.map(() => "?").join(",");
+    const rows = await db.prepare(`
+      SELECT r.id AS route_id, r.code, r.name_ar, r.name_en, r.default_capacity,
+             d.weekday, s.id AS slot_id, s.start_time, s.end_time, s.capacity_override
+      FROM delivery_routes r
+      JOIN delivery_route_days d ON d.route_id = r.id AND d.enabled = 1
+      JOIN delivery_route_slots s ON s.route_day_id = d.id AND s.active = 1
+      WHERE r.shop_domain = ? AND r.active = 1 AND r.id IN (${placeholders})
+      ORDER BY r.code, d.weekday, s.start_time
+    `).bind(shop, ...routeIds).all();
+    const routes = new Map();
+    for (const row of rows.results || []) {
+      if (!routes.has(row.route_id)) {
+        routes.set(row.route_id, { id: row.route_id, code: row.code, name_ar: row.name_ar, name_en: row.name_en, default_capacity: row.default_capacity, slots: [] });
+      }
+      routes.get(row.route_id).slots.push({
+        id: row.slot_id, weekday: Number(row.weekday), start_time: row.start_time, end_time: row.end_time,
+        capacity: Number(row.capacity_override ?? row.default_capacity),
+      });
+    }
+    return Array.from(routes.values());
+  }
+
+  function expandDates(routes, counts, fromDate, days) {
+    return routes.map(route => {
+      const dates = [];
+      for (let i = 0; i < days; i++) {
+        const date = addDays(fromDate, i);
+        const weekday = weekdayOf(date);
+        const slots = route.slots.filter(s => s.weekday === weekday).map(s => {
+          const booked = counts.get(`${route.id}|${s.id}|${date}`) || 0;
+          return { slotId: s.id, start: s.start_time, end: s.end_time, capacity: s.capacity, booked, remaining: Math.max(0, s.capacity - booked) };
+        });
+        if (slots.length) dates.push({ date, weekday, slots });
+      }
+      return { id: route.id, code: route.code, name_ar: route.name_ar, name_en: route.name_en, dates };
+    });
+  }
+
+  async function matchAreas(db, order) {
+    const address = order?.shippingAddress || {};
+    const governorate = await findGovernorate(db, address.provinceCode) || await findGovernorate(db, address.province);
+    if (!governorate) return { governorate: null, areas: [], matched: [] };
+    const areasResult = await db.prepare(`
+      SELECT a.id, a.name_ar, a.name_en, a.area_type, a.parent_area_id
+      FROM delivery_areas a WHERE a.governorate_id = ? AND a.active = 1 ORDER BY a.name_ar
+    `).bind(governorate.id).all();
+    const areas = areasResult.results || [];
+    const haystack = [address.city, address.address1, address.address2].filter(Boolean).join(" ").toLowerCase();
+    const matched = areas.filter(a =>
+      (a.name_ar && haystack.includes(String(a.name_ar).toLowerCase())) ||
+      (a.name_en && haystack.includes(String(a.name_en).toLowerCase()))
+    );
+    return { governorate, areas, matched };
+  }
+
+  async function routesForArea(db, shop, areaId) {
+    const rows = await db.prepare(`
+      SELECT r.id FROM delivery_route_areas ra
+      JOIN delivery_routes r ON r.id = ra.route_id
+      WHERE ra.area_id = ? AND ra.active = 1 AND r.active = 1 AND r.shop_domain = ?
+    `).bind(areaId, shop).all();
+    return (rows.results || []).map(r => Number(r.id));
+  }
+
+  async function handleAvailability(env, auth, perms, url) {
+    if (!perms.has("delivery.schedule.view") && !perms.has("delivery.booking.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const orderId = String(url.searchParams.get("orderId") || "");
+    const days = Math.min(Math.max(Number(url.searchParams.get("days") || 21), 1), 60);
+    let areaId = Number(url.searchParams.get("areaId") || 0) || null;
+    let match = { governorate: null, areas: [], matched: [] };
+    if (ORDER_GID.test(orderId)) {
+      const order = await fetchOrder(env, shop, orderId);
+      match = await matchAreas(env.DB, order);
+      if (!areaId && match.matched.length === 1) areaId = Number(match.matched[0].id);
+    }
+    if (!areaId) {
+      return json({ success: true, needsArea: true, governorate: match.governorate, areas: match.areas, matched: match.matched, routes: [] });
+    }
+    const area = await env.DB.prepare(`SELECT a.*, g.name_ar AS governorate_name_ar FROM delivery_areas a JOIN governorates g ON g.id = a.governorate_id WHERE a.id = ? AND a.active = 1`).bind(areaId).first();
+    if (!area) return json({ success: false, error: "Area not found" }, 404);
+    const routeIds = await routesForArea(env.DB, shop, areaId);
+    const from = cairoDate();
+    const routes = await routeSchedules(env.DB, shop, routeIds);
+    const counts = await slotCounts(env.DB, routeIds, from, addDays(from, days));
+    return json({ success: true, needsArea: false, governorate: match.governorate, areas: match.areas, matched: match.matched, area, routes: expandDates(routes, counts, from, days) });
+  }
+
+  async function handleBook(env, auth, workflow, body) {
+    const shop = auth.employee.shop_domain;
+    const orderId = workflow.shopify_order_id;
+    const areaId = Number(body.areaId);
+    const slotId = Number(body.slotId);
+    const date = String(body.date || "");
+    const today = cairoDate();
+    if (!Number.isInteger(areaId) || !Number.isInteger(slotId)) return json({ success: false, error: "Choose an area and a time slot" }, 400);
+    if (!validIsoDate(date) || date < today || date > addDays(today, 60)) return json({ success: false, error: "Choose a date from today up to 60 days ahead" }, 400);
+
+    const slot = await env.DB.prepare(`
+      SELECT s.id, s.route_id, d.weekday, r.code FROM delivery_route_slots s
+      JOIN delivery_route_days d ON d.id = s.route_day_id
+      JOIN delivery_routes r ON r.id = s.route_id
+      WHERE s.id = ? AND r.shop_domain = ?
+    `).bind(slotId, shop).first();
+    if (!slot) return json({ success: false, error: "Time slot not found" }, 404);
+    if (Number(slot.weekday) !== weekdayOf(date)) return json({ success: false, error: "This slot does not run on the chosen date" }, 400);
+
+    const order = await fetchOrder(env, shop, orderId);
+    const address = order?.shippingAddress || {};
+    const snapshot = JSON.stringify({
+      address1: address.address1 || null, address2: address.address2 || null,
+      city: address.city || null, province: address.province || null,
+    });
+    const existing = await loadBooking(env.DB, shop, orderId);
+    const isReschedule = existing && existing.status !== "cancelled";
+    try {
+      if (existing) {
+        await env.DB.prepare(`
+          UPDATE delivery_bookings
+          SET route_id = ?, route_slot_id = ?, area_id = ?, delivery_date = ?, status = 'scheduled',
+              customer_name = ?, customer_phone = ?, address_snapshot = ?,
+              confirmed_by_employee_id = ?, confirmed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).bind(slot.route_id, slotId, areaId, date, address.name || null, address.phone || order?.phone || null, snapshot, auth.employee.id, existing.id).run();
+      } else {
+        await env.DB.prepare(`
+          INSERT INTO delivery_bookings
+            (shop_domain, shopify_order_id, route_id, route_slot_id, area_id, delivery_date,
+             customer_name, customer_phone, address_snapshot, status,
+             confirmed_by_employee_id, confirmed_at, created_by_employee_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, CURRENT_TIMESTAMP, ?)
+        `).bind(shop, orderId, slot.route_id, slotId, areaId, date, address.name || null, address.phone || order?.phone || null, snapshot, auth.employee.id, auth.employee.id).run();
+      }
+    } catch (error) {
+      const message = String(error?.message || error);
+      if (message.includes("DELIVERY_ROUTE_CAPACITY_REACHED")) return json({ success: false, error: "This slot is full. Choose another date or slot." }, 409);
+      if (message.includes("DELIVERY_ROUTE_OR_AREA_NOT_AVAILABLE")) return json({ success: false, error: "This route, slot or area is not available" }, 409);
+      throw error;
+    }
+    const booking = await loadBooking(env.DB, shop, orderId);
+    await env.DB.prepare(`
+      INSERT INTO delivery_booking_events (booking_id, actor_employee_id, event_type, before_json, after_json)
+      VALUES (?, ?, ?, ?, ?)
+    `).bind(booking.id, auth.employee.id, isReschedule ? "rescheduled" : "booked",
+      existing ? JSON.stringify({ date: existing.delivery_date, slot: existing.route_slot_id, status: existing.status }) : null,
+      JSON.stringify({ date, slot: slotId, route: slot.code })).run();
+
+    const ok = await updateWorkflow(env.DB, workflow, {
+      fulfillment_status: "gdl_booked",
+      fulfillment_updated_by_employee_id: auth.employee.id,
+      fulfillment_updated_at: nowIso(),
+    });
+    if (!ok) return conflict();
+    await logActivity(env.DB, {
+      shop, actorId: auth.employee.id, action: isReschedule ? "fulfillment.reschedule" : "fulfillment.book",
+      entityType: "shopify_order", entityId: orderId,
+      before: existing ? { date: existing.delivery_date, route: existing.route_code } : null,
+      after: { date, route: slot.code, slot: slotId, area: areaId },
+    });
+    const sync = await syncTags(env, shop, orderId);
+    return json({ success: true, message: isReschedule ? "Delivery rescheduled" : "Delivery booked", workflow: await loadSalesWorkflow(env.DB, shop, orderId), booking, sync });
+  }
+
+  async function handleCalendar(env, auth, perms, url) {
+    if (!perms.has("delivery.schedule.view") && !perms.has("delivery.booking.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const from = validIsoDate(url.searchParams.get("from")) ? url.searchParams.get("from") : cairoDate();
+    const days = Math.min(Math.max(Number(url.searchParams.get("days") || 7), 1), 31);
+    const routeRows = await env.DB.prepare(`SELECT id FROM delivery_routes WHERE shop_domain = ? AND active = 1`).bind(shop).all();
+    const routeIds = (routeRows.results || []).map(r => Number(r.id));
+    const routes = await routeSchedules(env.DB, shop, routeIds);
+    const counts = await slotCounts(env.DB, routeIds, from, addDays(from, days - 1));
+    return json({ success: true, from, days, routes: expandDates(routes, counts, from, days) });
+  }
+
+  async function handleBookings(env, auth, perms, url) {
+    if (!perms.has("delivery.schedule.view") && !perms.has("delivery.booking.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const params = [shop];
+    let where = "b.shop_domain = ?";
+    const date = url.searchParams.get("date");
+    const routeId = Number(url.searchParams.get("routeId") || 0);
+    const status = url.searchParams.get("status");
+    if (validIsoDate(date)) { where += " AND b.delivery_date = ?"; params.push(date); }
+    else { where += " AND b.delivery_date >= ?"; params.push(cairoDate()); }
+    if (routeId) { where += " AND b.route_id = ?"; params.push(routeId); }
+    if (status) { where += " AND b.status = ?"; params.push(status); }
+    else where += " AND b.status <> 'cancelled'";
+    const rows = await env.DB.prepare(`
+      SELECT b.id, b.shopify_order_id, b.delivery_date, b.status, b.customer_name, b.address_snapshot,
+             r.code AS route_code, s.start_time, s.end_time, a.name_ar AS area_name_ar,
+             w.order_name, w.fulfillment_status
+      FROM delivery_bookings b
+      JOIN delivery_routes r ON r.id = b.route_id
+      JOIN delivery_route_slots s ON s.id = b.route_slot_id
+      JOIN delivery_areas a ON a.id = b.area_id
+      LEFT JOIN sales_order_workflows w ON w.shop_domain = b.shop_domain AND w.shopify_order_id = b.shopify_order_id
+      WHERE ${where}
+      ORDER BY b.delivery_date, s.start_time, r.code
+      LIMIT 300
+    `).bind(...params).all();
+    return json({ success: true, bookings: rows.results || [] });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pickup helpers: stock at branch, scan lookup, branch list
+  // ---------------------------------------------------------------------------
+
+  async function handleBranchStock(env, auth, perms, url) {
+    if (!perms.has("orders.view")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const orderId = String(url.searchParams.get("orderId") || "");
+    const locationId = String(url.searchParams.get("locationId") || "");
+    if (!ORDER_GID.test(orderId) || !LOCATION_GID.test(locationId)) return json({ success: false, error: "orderId and locationId are required" }, 400);
+    const order = await fetchOrder(env, shop, orderId);
+    const items = [];
+    for (const line of order?.lineItems?.nodes || []) {
+      const inventoryItemId = line.variant?.inventoryItem?.id;
+      let available = null;
+      if (inventoryItemId) {
+        const data = await shopifyGraphQL(env, shop, `#graphql
+          query AlreyadaStock($id: ID!, $loc: ID!) {
+            inventoryItem(id: $id) { inventoryLevel(locationId: $loc) { quantities(names: ["available"]) { name quantity } } }
+          }
+        `, { id: inventoryItemId, loc: locationId });
+        const q = data?.inventoryItem?.inventoryLevel?.quantities?.find(x => x.name === "available");
+        available = q ? Number(q.quantity) : 0;
+      }
+      items.push({ title: line.title, sku: line.sku, quantity: line.quantity, available, enough: available == null ? null : available >= Number(line.quantity) });
+    }
+    return json({ success: true, locationId, items, allAvailable: items.every(i => i.enough !== false) });
+  }
+
+  async function handleLookup(env, auth, perms, url) {
+    if (!perms.has("orders.view")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const raw = String(url.searchParams.get("name") || "").trim().replace(/^#/, "");
+    if (!/^[A-Za-z0-9-]{1,30}$/.test(raw)) return json({ success: false, error: "Scan or type a valid order number" }, 400);
+    const data = await shopifyGraphQL(env, shop, `#graphql
+      query AlreyadaLookup($q: String!) { orders(first: 1, query: $q) { nodes { id name } } }
+    `, { q: `name:${raw}` });
+    const node = data?.orders?.nodes?.[0];
+    if (!node) return json({ success: false, error: "No order with this number" }, 404);
+    return json({ success: true, orderId: node.id, name: node.name });
+  }
+
+  async function handleBranches(env, auth, perms) {
+    if (!perms.has("orders.view")) return forbidden();
+    const rows = await env.DB.prepare(`SELECT location_id, location_name, slug, pickup_enabled FROM branch_settings WHERE shop_domain = ? ORDER BY location_name`)
+      .bind(auth.employee.shop_domain).all();
+    return json({ success: true, branches: rows.results || [] });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Order note
+  // ---------------------------------------------------------------------------
+
+  async function handleNoteGet(env, auth, perms, url) {
+    if (!perms.has("orders.view")) return forbidden();
+    const orderId = String(url.searchParams.get("orderId") || "");
+    if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
+    const data = await shopifyGraphQL(env, auth.employee.shop_domain, `#graphql
+      query AlreyadaNote($id: ID!) { order(id: $id) { id note updatedAt } }
+    `, { id: orderId });
+    const revisions = await env.DB.prepare(`
+      SELECT r.id, r.status, r.new_note, r.created_at, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS employee_name
+      FROM order_note_revisions r LEFT JOIN employees e ON e.id = r.employee_id
+      WHERE r.shop_domain = ? AND r.shopify_order_id = ? ORDER BY r.created_at DESC, r.id DESC LIMIT 20
+    `).bind(auth.employee.shop_domain, orderId).all();
+    return json({ success: true, note: data?.order?.note || "", revisions: revisions.results || [] });
+  }
+
+  async function canEditNote(env, auth, perms, orderId) {
+    if (perms.has("orders.reassign") || perms.has("dispatch.manage")) return null;
+    if (perms.has("pickup.manage")) {
+      const w = await loadWorkflowRow(env.DB, auth.employee.shop_domain, orderId);
+      if (w?.pickup_location_id && branchAllowed(auth, perms, w.pickup_location_id)) return null;
+    }
+    if (perms.has("orders.sales_update")) return await ownsOrReassign(env, auth, perms, orderId);
+    return forbidden();
+  }
+
+  async function handleNoteSave(env, auth, perms, body) {
+    const shop = auth.employee.shop_domain;
+    const orderId = String(body.orderId || "");
+    if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
+    const denied = await canEditNote(env, auth, perms, orderId);
+    if (denied) return denied;
+    const base = typeof body.baseNote === "string" ? body.baseNote : null;
+    const note = typeof body.note === "string" ? body.note.slice(0, 5000) : null;
+    if (base === null || note === null) return json({ success: false, error: "baseNote and note are required" }, 400);
+    if (!note.trim() && base.trim() && body.confirmClear !== true) {
+      return json({ success: false, error: "Confirm that you want to clear the note", code: "confirm_clear" }, 400);
+    }
+    if (note === base) return json({ success: false, error: "The note has not changed" }, 400);
+
+    const mode = (await getSetting(env.DB, shop, "sync.note.mode")) === "live" ? "live" : "preview";
+    const inserted = await env.DB.prepare(`
+      INSERT INTO order_note_revisions (shop_domain, shopify_order_id, employee_id, base_note, new_note, status)
+      VALUES (?, ?, ?, ?, ?, 'pending')
+    `).bind(shop, orderId, auth.employee.id, base, note).run();
+    const revisionId = Number(inserted.meta?.last_row_id);
+    const job = await upsertJob(env.DB, shop, orderId, "shopify_note", { base, note, revisionId }, mode);
+    const result = await processJob(env, job);
+    await logActivity(env.DB, {
+      shop, actorId: auth.employee.id, action: "order.note_edit", entityType: "shopify_order", entityId: orderId,
+      after: { revisionId, mode, result: result?.status || result?.mode || (result?.error ? "failed" : null) },
+    });
+    if (result?.status === "conflict") {
+      return json({ success: false, error: "The note was changed in Shopify after you opened it. Review both versions.", code: "conflict", current: result.current }, 409);
+    }
+    return json({ success: true, message: mode === "live" ? "Note saved to Shopify" : "Note saved (preview: not yet written to Shopify)", result, mode });
+  }
+
+  // ---------------------------------------------------------------------------
+  // My Work (role-aware queues from D1)
+  // ---------------------------------------------------------------------------
+
+  async function queue(db, sql, params) {
+    return (await db.prepare(sql).bind(...params).all()).results || [];
+  }
+
+  async function handleMyWork(env, auth, perms) {
+    if (!perms.has("orders.view")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const me = auth.employee.id;
+    const now = nowIso();
+    const base = `
+      SELECT w.shopify_order_id, w.order_name, w.stage, w.contact_status, w.callback_at, w.fulfillment_type,
+             w.fulfillment_status, w.scheduled_date, w.scheduled_window, w.pickup_location_id, w.shipday_action,
+             w.shipday_action_done_at, w.updated_at, oa.assigned_employee_id, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS owner_name
+      FROM sales_order_workflows w
+      LEFT JOIN order_assignments oa ON oa.shop_domain = w.shop_domain AND oa.shopify_order_id = w.shopify_order_id
+      LEFT JOIN employees e ON e.id = oa.assigned_employee_id
+      WHERE w.shop_domain = ?`;
+    const sections = [];
+
+    if (perms.has("orders.sales_update") && perms.has("orders.claim")) {
+      sections.push({ key: "sales_callbacks", items: await queue(env.DB, `${base} AND oa.assigned_employee_id = ? AND w.stage = 'awaiting_callback' ORDER BY w.callback_at IS NULL, w.callback_at`, [shop, me]) });
+      sections.push({ key: "sales_active", items: await queue(env.DB, `${base} AND oa.assigned_employee_id = ? AND w.stage IN ('stock_check','ready_to_contact','needs_modification','awaiting_shipping_method') ORDER BY w.updated_at`, [shop, me]) });
+      sections.push({ key: "sales_booking", items: await queue(env.DB, `${base} AND oa.assigned_employee_id = ? AND w.fulfillment_status IN ('gdl_booking_pending','pickup_branch_pending','bosta_address_pending') ORDER BY w.updated_at`, [shop, me]) });
+    }
+    if (perms.has("dispatch.manage")) {
+      sections.push({ key: "shipping_vip", items: await queue(env.DB, `${base} AND w.fulfillment_type = 'vip_express' AND w.stage = 'in_fulfillment' ORDER BY w.scheduled_date IS NULL DESC, w.scheduled_date`, [shop]) });
+      sections.push({ key: "shipping_express", items: await queue(env.DB, `${base} AND w.fulfillment_type = 'express' AND w.stage = 'in_fulfillment' ORDER BY w.scheduled_date IS NULL DESC, w.scheduled_date`, [shop]) });
+      sections.push({ key: "shipping_shipday", items: await queue(env.DB, `${base} AND w.shipday_action IS NOT NULL AND w.shipday_action_done_at IS NULL AND w.stage <> 'cancelled' ORDER BY w.updated_at`, [shop]) });
+      sections.push({ key: "shipping_gdl_today", items: await queue(env.DB, `${base} AND w.fulfillment_type = 'gdl' AND w.fulfillment_status = 'gdl_booked' AND w.shopify_order_id IN (SELECT shopify_order_id FROM delivery_bookings WHERE shop_domain = ? AND status <> 'cancelled' AND delivery_date BETWEEN ? AND ?) ORDER BY w.updated_at`, [shop, shop, cairoDate(), addDays(cairoDate(), 1)]) });
+    }
+    if (perms.has("orders.inventory_update")) {
+      sections.push({ key: "warehouse_pack", items: await queue(env.DB, `${base} AND (w.fulfillment_status = 'bosta_ready_to_ship' OR w.fulfillment_status IN ('express_scheduled','vip_scheduled')) ORDER BY w.fulfillment_type = 'vip_express' DESC, w.updated_at`, [shop]) });
+    }
+    if (perms.has("pickup.manage")) {
+      const scoped = !perms.has("orders.reassign");
+      const branchId = auth.employee.branch_location_id || "";
+      const where = scoped ? " AND w.pickup_location_id = ?" : "";
+      const params = scoped ? [shop, branchId] : [shop];
+      sections.push({ key: "branch_prepare", items: await queue(env.DB, `${base} AND w.fulfillment_status = 'pickup_preparing'${where} ORDER BY w.updated_at`, params) });
+      sections.push({ key: "branch_ready", items: await queue(env.DB, `${base} AND w.fulfillment_status = 'pickup_ready'${where} ORDER BY w.updated_at`, params) });
+    }
+    if (perms.has("orders.reassign")) {
+      sections.push({ key: "supervisor_overdue", items: await queue(env.DB, `${base} AND w.stage = 'awaiting_callback' AND w.callback_at IS NOT NULL AND w.callback_at < ? ORDER BY w.callback_at`, [shop, now]) });
+      sections.push({ key: "supervisor_type", items: await queue(env.DB, `${base} AND w.stage = 'awaiting_shipping_method' ORDER BY w.updated_at`, [shop]) });
+      sections.push({ key: "supervisor_failed", items: await queue(env.DB, `${base} AND w.fulfillment_status IN ('gdl_failed','express_failed','vip_failed','bosta_returned') ORDER BY w.updated_at DESC`, [shop]) });
+      const workload = await env.DB.prepare(`
+        SELECT e.id, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS display_name, r.code AS role_code, COUNT(w.id) AS open_orders
+        FROM employees e JOIN roles r ON r.id = e.role_id
+        LEFT JOIN order_assignments oa ON oa.assigned_employee_id = e.id AND oa.shop_domain = e.shop_domain
+        LEFT JOIN sales_order_workflows w ON w.shop_domain = oa.shop_domain AND w.shopify_order_id = oa.shopify_order_id AND w.stage NOT IN ('completed','cancelled')
+        WHERE e.shop_domain = ? AND e.status = 'active' AND r.code = 'sales'
+        GROUP BY e.id ORDER BY open_orders DESC
+      `).bind(shop).all();
+      sections.push({ key: "supervisor_workload", rows: workload.results || [] });
+    }
+    if (perms.has("integrations.manage") || perms.has("orders.reassign")) {
+      const sync = await env.DB.prepare(`
+        SELECT channel, status, COUNT(*) AS total FROM order_sync_jobs WHERE shop_domain = ? GROUP BY channel, status
+      `).bind(shop).all();
+      sections.push({ key: "sync_health", rows: sync.results || [] });
+    }
+    // Hide empty item sections except summary rows.
+    return json({ success: true, sections: sections.filter(s => s.rows || (s.items && s.items.length)), roleSections: sections.map(s => s.key), now });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings, rate mapping, branches, integration report, sync health
+  // ---------------------------------------------------------------------------
+
+  const SETTABLE = {
+    "sync.tags.mode": v => ["preview", "live"].includes(v),
+    "sync.note.mode": v => ["preview", "live"].includes(v),
+    "sync.pickup.mode": v => ["preview", "live"].includes(v),
+    "shipday.import_categories": v => Array.isArray(v) && v.every(x => typeof x === "string" && x.length < 30),
+  };
+
+  async function handleSettingsGet(env, auth, perms) {
+    if (!perms.has("integrations.manage") && !perms.has("orders.reassign")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const settings = {};
+    for (const key of Object.keys(SETTABLE)) settings[key] = await getSetting(env.DB, shop, key);
+    const [rates, branches, health, report, scopes] = await Promise.all([
+      env.DB.prepare(`SELECT rate_key, rate_title, rate_code, rate_source, delivery_category, order_count, last_seen_at, fulfillment_type FROM shipping_rate_mappings WHERE shop_domain = ? ORDER BY fulfillment_type IS NOT NULL, order_count DESC`).bind(shop).all(),
+      env.DB.prepare(`SELECT location_id, location_name, slug, pickup_enabled FROM branch_settings WHERE shop_domain = ? ORDER BY location_name`).bind(shop).all(),
+      env.DB.prepare(`SELECT j.channel, j.status, j.attempts, j.last_error, j.updated_at, j.shopify_order_id, w.order_name FROM order_sync_jobs j LEFT JOIN sales_order_workflows w ON w.shop_domain = j.shop_domain AND w.shopify_order_id = j.shopify_order_id WHERE j.shop_domain = ? AND j.status IN ('failed','blocked','conflict') ORDER BY j.updated_at DESC LIMIT 50`).bind(shop).all(),
+      getSetting(env.DB, shop, "integration.report"),
+      grantedScopes(env.DB, shop),
+    ]);
+    const counts = await env.DB.prepare(`SELECT channel, status, COUNT(*) AS total FROM order_sync_jobs WHERE shop_domain = ? GROUP BY channel, status`).bind(shop).all();
+    return json({
+      success: true, settings, rates: rates.results || [], branches: branches.results || [],
+      syncProblems: health.results || [], syncCounts: counts.results || [], report,
+      scopes: Array.from(scopes),
+      canEdit: perms.has("integrations.manage"),
+    });
+  }
+
+  async function handleSettingsSave(env, auth, perms, body) {
+    if (!perms.has("integrations.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const key = String(body.key || "");
+    if (!SETTABLE[key] || !SETTABLE[key](body.value)) return json({ success: false, error: "Invalid setting" }, 400);
+    const before = await getSetting(env.DB, shop, key);
+    await setSetting(env.DB, shop, key, body.value, auth.employee.id);
+    // Switching a channel to live re-queues its preview jobs so they apply.
+    const channel = { "sync.tags.mode": "shopify_tags", "sync.note.mode": "shopify_note", "sync.pickup.mode": "shopify_fulfillment" }[key];
+    let requeued = 0;
+    if (channel) {
+      const res = await env.DB.prepare(`
+        UPDATE order_sync_jobs SET mode = ?, status = CASE WHEN status IN ('preview','failed','blocked') THEN 'pending' ELSE status END,
+          attempts = 0, next_attempt_at = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE shop_domain = ? AND channel = ? AND status IN ('preview','failed','blocked','pending')
+      `).bind(body.value, shop, channel).run();
+      requeued = Number(res.meta?.changes || 0);
+    }
+    await logActivity(env.DB, { shop, actorId: auth.employee.id, action: "settings.update", entityType: "setting", entityId: key, before: { value: before }, after: { value: body.value, requeued } });
+    return json({ success: true, message: "Setting saved", requeued });
+  }
+
+  const RECENT_ORDERS_QUERY = `#graphql
+    query AlreyadaRecent($first: Int!) {
+      orders(first: $first, sortKey: CREATED_AT, reverse: true) {
+        nodes {
+          id sourceName note tags displayFulfillmentStatus
+          shippingLines(first: 3) { nodes { title code source carrierIdentifier deliveryCategory } }
+          fulfillments(first: 5) { status displayStatus service { serviceName } trackingInfo(first: 2) { company } }
+        }
+      }
+    }
+  `;
+
+  async function handleRatesRefresh(env, auth, perms) {
+    if (!perms.has("integrations.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const data = await shopifyGraphQL(env, shop, RECENT_ORDERS_QUERY, { first: 100 });
+    const orders = data?.orders?.nodes || [];
+    const rates = new Map();
+    for (const order of orders) {
+      for (const line of order.shippingLines?.nodes || []) {
+        const key = rateKeyOf(line);
+        if (!rates.has(key)) rates.set(key, { line, count: 0 });
+        rates.get(key).count++;
+      }
+    }
+    for (const [key, { line, count }] of rates) {
+      await env.DB.prepare(`
+        INSERT INTO shipping_rate_mappings (shop_domain, rate_key, rate_title, rate_code, rate_source, delivery_category, order_count, last_seen_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ON CONFLICT(shop_domain, rate_key) DO UPDATE SET
+          order_count = excluded.order_count, delivery_category = excluded.delivery_category,
+          last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+      `).bind(shop, key, String(line.title || "(no title)").slice(0, 200), line.code || null, line.source || null, line.deliveryCategory || null, count).run();
+    }
+
+    // Integration footprint report (aggregate only, no customer data).
+    const trackingCompanies = {};
+    const fulfillmentServices = {};
+    const fulfillmentDisplay = {};
+    const sources = {};
+    const categories = {};
+    const tagCounts = {};
+    let withNote = 0;
+    let fulfilled = 0;
+    for (const order of orders) {
+      sources[order.sourceName || "unknown"] = (sources[order.sourceName || "unknown"] || 0) + 1;
+      if (order.note) withNote++;
+      if (order.displayFulfillmentStatus === "FULFILLED") fulfilled++;
+      for (const line of order.shippingLines?.nodes || []) {
+        const c = line.deliveryCategory || "unknown";
+        categories[c] = (categories[c] || 0) + 1;
+      }
+      for (const f of order.fulfillments || []) {
+        const service = f.service?.serviceName || "(none)";
+        fulfillmentServices[service] = (fulfillmentServices[service] || 0) + 1;
+        const display = f.displayStatus || "(none)";
+        fulfillmentDisplay[display] = (fulfillmentDisplay[display] || 0) + 1;
+        for (const t of f.trackingInfo || []) {
+          const company = t.company || "(none)";
+          trackingCompanies[company] = (trackingCompanies[company] || 0) + 1;
+        }
+      }
+      for (const tag of order.tags || []) tagCounts[tag] = (tagCounts[tag] || 0) + 1;
+    }
+    const topTags = Object.entries(tagCounts).sort((a, b) => b[1] - a[1]).slice(0, 40);
+    const report = {
+      generatedAt: nowIso(), ordersScanned: orders.length, withNote, fulfilled,
+      sources, deliveryCategories: categories, trackingCompanies, fulfillmentServices, fulfillmentDisplay, topTags,
+      rates: Array.from(rates.values()).map(({ line, count }) => ({ title: line.title, code: line.code, source: line.source, carrier: line.carrierIdentifier, deliveryCategory: line.deliveryCategory, count })),
+    };
+    await setSetting(env.DB, shop, "integration.report", report, auth.employee.id);
+    await logActivity(env.DB, { shop, actorId: auth.employee.id, action: "settings.rates_refresh", entityType: "setting", entityId: "shipping_rate_mappings", after: { rates: rates.size, orders: orders.length } });
+    return json({ success: true, message: "Rates and integration report refreshed", report });
+  }
+
+  async function handleRateSave(env, auth, perms, body) {
+    if (!perms.has("integrations.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const type = body.fulfillmentType == null || body.fulfillmentType === "" ? null : String(body.fulfillmentType);
+    if (type !== null && !FULFILLMENT_TYPES.includes(type)) return json({ success: false, error: "Unknown fulfillment type" }, 400);
+    const res = await env.DB.prepare(`
+      UPDATE shipping_rate_mappings SET fulfillment_type = ?, updated_by_employee_id = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE shop_domain = ? AND rate_key = ?
+    `).bind(type, auth.employee.id, shop, String(body.rateKey || "")).run();
+    if (!Number(res.meta?.changes || 0)) return json({ success: false, error: "Rate not found" }, 404);
+    await logActivity(env.DB, { shop, actorId: auth.employee.id, action: "settings.rate_map", entityType: "shipping_rate", entityId: String(body.rateKey || "").slice(0, 120), after: { fulfillment_type: type } });
+    return json({ success: true, message: "Mapping saved" });
+  }
+
+  async function handleBranchesRefresh(env, auth, perms) {
+    if (!perms.has("integrations.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const data = await shopifyGraphQL(env, shop, `#graphql
+      query AlreyadaLocations { locations(first: 100) { nodes { id name isActive } } }
+    `);
+    const used = new Set(((await env.DB.prepare(`SELECT slug FROM branch_settings WHERE shop_domain = ?`).bind(shop).all()).results || []).map(r => r.slug));
+    let added = 0;
+    for (const loc of data?.locations?.nodes || []) {
+      if (!loc.isActive) continue;
+      const exists = await env.DB.prepare(`SELECT 1 FROM branch_settings WHERE shop_domain = ? AND location_id = ?`).bind(shop, loc.id).first();
+      if (exists) {
+        await env.DB.prepare(`UPDATE branch_settings SET location_name = ? WHERE shop_domain = ? AND location_id = ?`).bind(loc.name, shop, loc.id).run();
+        continue;
+      }
+      let slug = slugify(loc.name) || `branch_${loc.id.split("/").pop()}`;
+      while (used.has(slug)) slug = `${slug}_${loc.id.split("/").pop()}`.slice(0, 30);
+      used.add(slug);
+      await env.DB.prepare(`INSERT INTO branch_settings (shop_domain, location_id, location_name, slug, pickup_enabled, updated_by_employee_id) VALUES (?, ?, ?, ?, 0, ?)`)
+        .bind(shop, loc.id, loc.name, slug, auth.employee.id).run();
+      added++;
+    }
+    return json({ success: true, message: `Locations refreshed (${added} new)` });
+  }
+
+  async function handleBranchSave(env, auth, perms, body) {
+    if (!perms.has("integrations.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const locationId = String(body.locationId || "");
+    const slug = slugify(body.slug);
+    if (!LOCATION_GID.test(locationId) || !slug) return json({ success: false, error: "A location and a slug (letters, numbers, _) are required" }, 400);
+    try {
+      const res = await env.DB.prepare(`
+        UPDATE branch_settings SET slug = ?, pickup_enabled = ?, updated_by_employee_id = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE shop_domain = ? AND location_id = ?
+      `).bind(slug, body.pickupEnabled ? 1 : 0, auth.employee.id, shop, locationId).run();
+      if (!Number(res.meta?.changes || 0)) return json({ success: false, error: "Location not found. Refresh locations first." }, 404);
+    } catch (error) {
+      if (/UNIQUE/i.test(String(error?.message))) return json({ success: false, error: "Another branch already uses this slug" }, 409);
+      throw error;
+    }
+    await logActivity(env.DB, { shop, actorId: auth.employee.id, action: "settings.branch", entityType: "location", entityId: locationId, after: { slug, pickup_enabled: Boolean(body.pickupEnabled) } });
+    return json({ success: true, message: "Branch saved" });
+  }
+
+  async function handleSyncRetry(env, auth, perms, body) {
+    if (!perms.has("integrations.manage") && !perms.has("orders.reassign")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const orderId = String(body.orderId || "");
+    const channel = String(body.channel || "");
+    if (!ORDER_GID.test(orderId) || !["shopify_tags", "shopify_note", "shopify_fulfillment"].includes(channel)) {
+      return json({ success: false, error: "orderId and channel are required" }, 400);
+    }
+    if (channel === "shopify_tags") {
+      const sync = await syncTags(env, shop, orderId);
+      return json({ success: true, message: "Tag sync re-run", sync });
+    }
+    const job = await env.DB.prepare(`SELECT * FROM order_sync_jobs WHERE shop_domain = ? AND shopify_order_id = ? AND channel = ?`).bind(shop, orderId, channel).first();
+    if (!job) return json({ success: false, error: "Nothing to retry" }, 404);
+    if (job.status === "conflict") return json({ success: false, error: "Resolve the note conflict from the order instead" }, 409);
+    await env.DB.prepare(`UPDATE order_sync_jobs SET status = 'pending', attempts = 0, next_attempt_at = NULL WHERE id = ?`).bind(job.id).run();
+    const result = await processJob(env, { ...job, status: "pending", attempts: 0 });
+    return json({ success: true, message: "Retried", result });
+  }
+
+  // D1-driven order views for the Orders page.
+  const VIEWS = {
+    mine: { where: "oa.assigned_employee_id = ? AND w.stage NOT IN ('completed','cancelled')", me: true },
+    stock: { where: "w.stage = 'stock_check'" },
+    contact: { where: "w.stage IN ('ready_to_contact','needs_modification')" },
+    callbacks: { where: "w.stage = 'awaiting_callback'", order: "w.callback_at IS NULL, w.callback_at" },
+    fulfillment: { where: "w.stage = 'awaiting_shipping_method'" },
+    pickup: { where: "w.fulfillment_type = 'pickup' AND w.stage = 'in_fulfillment'" },
+    bosta: { where: "w.fulfillment_type = 'bosta' AND w.stage = 'in_fulfillment'" },
+    gdl: { where: "w.fulfillment_type = 'gdl' AND w.stage = 'in_fulfillment'" },
+    express: { where: "w.fulfillment_type = 'express' AND w.stage = 'in_fulfillment'" },
+    vip: { where: "w.fulfillment_type = 'vip_express' AND w.stage = 'in_fulfillment'" },
+    shipday: { where: "w.shipday_action IS NOT NULL AND w.shipday_action_done_at IS NULL AND w.stage <> 'cancelled'" },
+    completed: { where: "w.stage = 'completed'" },
+    cancelled: { where: "w.stage = 'cancelled'" },
+  };
+
+  async function viewOrderIds(env, auth, view, page) {
+    const spec = VIEWS[view];
+    if (!spec) return null;
+    const shop = auth.employee.shop_domain;
+    const params = [shop];
+    if (spec.me) params.push(auth.employee.id);
+    const rows = await env.DB.prepare(`
+      SELECT w.shopify_order_id FROM sales_order_workflows w
+      LEFT JOIN order_assignments oa ON oa.shop_domain = w.shop_domain AND oa.shopify_order_id = w.shopify_order_id
+      WHERE w.shop_domain = ? AND ${spec.where}
+      ORDER BY ${spec.order || "w.updated_at DESC"}
+      LIMIT 26 OFFSET ?
+    `).bind(...params, page * 25).all();
+    const ids = (rows.results || []).map(r => r.shopify_order_id);
+    return { ids: ids.slice(0, 25), hasNextPage: ids.length > 25 };
+  }
+
+  async function workflowSummaries(db, shop, orderIds) {
+    if (!orderIds.length) return new Map();
+    const placeholders = orderIds.map(() => "?").join(",");
+    const rows = await db.prepare(`
+      SELECT shopify_order_id, stage, contact_status, callback_at, fulfillment_type, fulfillment_status,
+             scheduled_date, scheduled_window, shipday_action, shipday_action_done_at, contact_attempts
+      FROM sales_order_workflows WHERE shop_domain = ? AND shopify_order_id IN (${placeholders})
+    `).bind(shop, ...orderIds).all();
+    const syncRows = await db.prepare(`
+      SELECT shopify_order_id, channel, status, mode FROM order_sync_jobs WHERE shop_domain = ? AND shopify_order_id IN (${placeholders})
+    `).bind(shop, ...orderIds).all();
+    const sync = new Map();
+    for (const row of syncRows.results || []) {
+      if (!sync.has(row.shopify_order_id)) sync.set(row.shopify_order_id, []);
+      sync.get(row.shopify_order_id).push({ channel: row.channel, status: row.status, mode: row.mode });
+    }
+    return new Map((rows.results || []).map(r => [r.shopify_order_id, { ...r, sync: sync.get(r.shopify_order_id) || [] }]));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Router
+  // ---------------------------------------------------------------------------
+
+  async function handle(request, env, auth, path, url) {
+    const perms = await permissionSet(env.DB, auth.employee.id);
+    const method = request.method;
+    const body = method === "POST" ? await request.json().catch(() => null) : null;
+    if (method === "POST" && (!body || typeof body !== "object")) {
+      return json({ success: false, error: "A valid JSON body is required" }, 400);
+    }
+
+    if (path === "/api/orders/detail" && method === "GET") return await handleDetail(env, auth, perms, url);
+    if (path === "/api/orders/lookup" && method === "GET") return await handleLookup(env, auth, perms, url);
+    if (path === "/api/orders/note" && method === "GET") return await handleNoteGet(env, auth, perms, url);
+    if (path === "/api/orders/note" && method === "POST") return await handleNoteSave(env, auth, perms, body);
+    if (path === "/api/orders/fulfillment/type" && method === "POST") return await handleSetType(env, auth, perms, body);
+    if (path === "/api/orders/fulfillment/action" && method === "POST") return await handleAction(env, auth, perms, body);
+    if (path === "/api/orders/fulfillment/stock" && method === "GET") return await handleBranchStock(env, auth, perms, url);
+    if (path === "/api/delivery/availability" && method === "GET") return await handleAvailability(env, auth, perms, url);
+    if (path === "/api/delivery/calendar" && method === "GET") return await handleCalendar(env, auth, perms, url);
+    if (path === "/api/delivery/bookings" && method === "GET") return await handleBookings(env, auth, perms, url);
+    if (path === "/api/branches" && method === "GET") return await handleBranches(env, auth, perms);
+    if (path === "/api/my-work" && method === "GET") return await handleMyWork(env, auth, perms);
+    if (path === "/api/settings" && method === "GET") return await handleSettingsGet(env, auth, perms);
+    if (path === "/api/settings" && method === "POST") return await handleSettingsSave(env, auth, perms, body);
+    if (path === "/api/settings/rates/refresh" && method === "POST") return await handleRatesRefresh(env, auth, perms);
+    if (path === "/api/settings/rates" && method === "POST") return await handleRateSave(env, auth, perms, body);
+    if (path === "/api/settings/branches/refresh" && method === "POST") return await handleBranchesRefresh(env, auth, perms);
+    if (path === "/api/settings/branches" && method === "POST") return await handleBranchSave(env, auth, perms, body);
+    if (path === "/api/sync/retry" && method === "POST") return await handleSyncRetry(env, auth, perms, body);
+    return json({ success: false, error: "Route not found" }, 404);
+  }
+
+  return { handle, runScheduled, viewOrderIds, workflowSummaries, syncTags, permissionSet };
+}
+
+export const ENGINE_PATHS = new Set([
+  "/api/orders/detail", "/api/orders/lookup", "/api/orders/note",
+  "/api/orders/fulfillment/type", "/api/orders/fulfillment/action", "/api/orders/fulfillment/stock",
+  "/api/delivery/availability", "/api/delivery/calendar", "/api/delivery/bookings",
+  "/api/branches", "/api/my-work",
+  "/api/settings", "/api/settings/rates/refresh", "/api/settings/rates",
+  "/api/settings/branches/refresh", "/api/settings/branches", "/api/sync/retry",
+]);

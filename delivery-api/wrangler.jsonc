@@ -7,6 +7,10 @@
   "vars": {
     "SHOPIFY_CLIENT_ID": "460e572f3a8fa90fd5a5885e4077c2f5"
   },
+  // Retries live Shopify sync jobs (notes, tags, pickup fulfillment) every 5 minutes.
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
   "d1_databases": [
     {
       "binding": "DB",
