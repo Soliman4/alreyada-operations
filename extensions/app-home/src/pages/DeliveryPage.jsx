@@ -1,1393 +1,393 @@
-
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { CalendarTab, BookingsTab } from '../components/DeliveryCalendar.jsx';
-import { LanguageSwitch } from '../components/common.jsx';
-import { tr } from '../lib/i18n.js';
-
-const API_BASE =
-  'https://alreyada-delivery-api.alreadydeliveryeg.workers.dev';
-
-const WEEKDAYS = [
-  { id: 6, en: 'Saturday', ar: 'السبت' },
-  { id: 0, en: 'Sunday', ar: 'الأحد' },
-  { id: 1, en: 'Monday', ar: 'الاثنين' },
-  { id: 2, en: 'Tuesday', ar: 'الثلاثاء' },
-  { id: 3, en: 'Wednesday', ar: 'الأربعاء' },
-  { id: 4, en: 'Thursday', ar: 'الخميس' },
-  { id: 5, en: 'Friday', ar: 'الجمعة' },
-];
-
-function emptyDays() {
-  return WEEKDAYS.map(day => ({
-    weekday: day.id,
-    enabled: false,
-    slots: [],
-  }));
-}
-
-function readValue(event) {
-  // Shopify web components may provide either a DOM event or the value itself.
-  if (typeof event === 'string' || typeof event === 'number') {
-    return String(event);
-  }
-
-  return event?.currentTarget?.value ??
-    event?.target?.value ??
-    event?.detail?.value ??
-    '';
-}
-
-function readChecked(event) {
-  if (typeof event === 'boolean') return event;
-
-  return event?.currentTarget?.checked ??
-    event?.target?.checked ??
-    event?.detail?.checked ??
-    false;
-}
-
-function LegacyScheduleTab() {
-  const [governorates, setGovernorates] = useState([]);
-  const [selectedGovernorate, setSelectedGovernorate] =
-    useState('');
-
-  const [days, setDays] = useState(emptyDays());
-
-  const [loadingGovernorates, setLoadingGovernorates] = useState(true);
-  const [loadingSchedule, setLoadingSchedule] = useState(false);
-  const [saving, setSaving] = useState(false);
-
-  const [error, setError] = useState('');
-  const [scheduleError, setScheduleError] = useState('');
-  const [success, setSuccess] = useState('');
-
-  // Load governorates
-  useEffect(() => {
-    let cancelled = false;
-
-    async function loadGovernorates() {
-      try {
-        setLoadingGovernorates(true);
-        setError('');
-
-        // This endpoint requires an authenticated active Shopify employee.
-        const data = await adminApi('/api/governorates');
-
-        if (!cancelled) {
-          const list = data.governorates || [];
-          setGovernorates(list);
-          setSelectedGovernorate(current =>
-            current && list.some(item => item.code === current)
-              ? current
-              : (list[0]?.code || '')
-          );
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setError(err.message || 'Unable to load governorates');
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingGovernorates(false);
-        }
-      }
-    }
-
-    loadGovernorates();
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Load selected governorate schedule
-  useEffect(() => {
-    let cancelled = false;
-
-    async function loadSchedule() {
-      if (!selectedGovernorate) return;
-
-      try {
-        setLoadingSchedule(true);
-        setScheduleError('');
-        setSuccess('');
-
-        // Keep the legacy governorate schedule, but authenticate the read.
-        const data = await adminApi(
-          `/api/schedule?province=${encodeURIComponent(selectedGovernorate)}`
-        );
-
-        const normalizedDays = WEEKDAYS.map(weekday => {
-          const savedDay = (data.days || []).find(
-            item => Number(item.weekday) === weekday.id
-          );
-
-          return {
-            weekday: weekday.id,
-            enabled: savedDay ? Boolean(savedDay.enabled) : false,
-            slots: (savedDay?.slots || []).map(slot => ({
-              id: slot.id,
-              start_time: slot.start_time || '09:00',
-              end_time: slot.end_time || '12:00',
-              capacity: Number(slot.capacity ?? 4),
-              active: slot.active !== false,
-            })),
-          };
-        });
-
-        if (!cancelled) {
-          setDays(normalizedDays);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setScheduleError(err.message || 'Unable to load schedule');
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingSchedule(false);
-        }
-      }
-    }
-
-    loadSchedule();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedGovernorate]);
-
-  const selectedGovernorateData = governorates.find(
-    item => item.code === selectedGovernorate
-  );
-  const selectedName = selectedGovernorateData
-    ? `${selectedGovernorateData.name_ar} - ${selectedGovernorateData.name_en}`
-    : '';
-
-  function updateDay(weekday, updates) {
-    setDays(current =>
-      current.map(day =>
-        day.weekday === weekday
-          ? { ...day, ...updates }
-          : day
-      )
-    );
-
-    setSuccess('');
-  }
-
-  function updateSlot(weekday, slotIndex, updates) {
-    setDays(current =>
-      current.map(day => {
-        if (day.weekday !== weekday) return day;
-
-        return {
-          ...day,
-          slots: day.slots.map((slot, index) =>
-            index === slotIndex
-              ? { ...slot, ...updates }
-              : slot
-          ),
-        };
-      })
-    );
-
-    setSuccess('');
-  }
-
-  function addSlot(weekday) {
-    setDays(current =>
-      current.map(day => {
-        if (day.weekday !== weekday) return day;
-
-        return {
-          ...day,
-          enabled: true,
-          slots: [
-            ...day.slots,
-            {
-              id: null,
-              start_time: '09:00',
-              end_time: '12:00',
-              capacity: 4,
-              active: true,
-            },
-          ],
-        };
-      })
-    );
-
-    setSuccess('');
-  }
-
-  function deleteSlot(weekday, slotIndex) {
-    setDays(current =>
-      current.map(day => {
-        if (day.weekday !== weekday) return day;
-
-        return {
-          ...day,
-          slots: day.slots.filter(
-            (_, index) => index !== slotIndex
-          ),
-        };
-      })
-    );
-
-    setSuccess('');
-  }
-
-  function validateDays() {
-    for (const day of days) {
-      if (!day.enabled) continue;
-
-      for (const slot of day.slots) {
-        if (!slot.start_time || !slot.end_time) {
-          return 'Please enter start and end time for every slot.';
-        }
-
-        if (slot.start_time >= slot.end_time) {
-          return 'Slot end time must be later than start time.';
-        }
-
-        const capacity = Number(slot.capacity);
-
-        if (
-          !Number.isInteger(capacity) ||
-          capacity < 1 ||
-          capacity > 1000
-        ) {
-          return 'Capacity must be between 1 and 1000.';
-        }
-      }
-
-      const sortedSlots = [...day.slots].sort(
-        (a, b) => a.start_time.localeCompare(b.start_time)
-      );
-
-      for (let i = 1; i < sortedSlots.length; i++) {
-        if (
-          sortedSlots[i].start_time <
-          sortedSlots[i - 1].end_time
-        ) {
-          const weekday = WEEKDAYS.find(
-            item => item.id === day.weekday
-          );
-
-          return `Slots overlap on ${weekday?.en || 'this day'}.`;
-        }
-      }
-    }
-
-    return '';
-  }
-
-  async function saveSchedule() {
-    if (!selectedGovernorate) {
-      setScheduleError('Please select a governorate.');
-      return;
-    }
-
-    const validation = validateDays();
-
-    if (validation) {
-      setScheduleError(validation);
-      setSuccess('');
-      return;
-    }
-
-    try {
-      setSaving(true);
-      setScheduleError('');
-      setSuccess('');
-
-      if (
-  typeof shopify === 'undefined' ||
-  !shopify.auth ||
-  typeof shopify.auth.idToken !== 'function'
-) {
-  throw new Error(
-    'Shopify authentication API is unavailable.'
-  );
-}
-
-const token = await shopify.auth.idToken();
-
-if (!token) {
-  throw new Error('Shopify did not return an authentication token.');
-}
-      if (!token) {
-        throw new Error('Unable to get Shopify authentication token.');
-      }
-
-      const payload = {
-        province: selectedGovernorate,
-        days: days.map(day => ({
-          weekday: day.weekday,
-          enabled: day.enabled,
-          slots: day.slots.map(slot => ({
-            start_time: slot.start_time,
-            end_time: slot.end_time,
-            capacity: Number(slot.capacity),
-            active: slot.active !== false,
-          })),
-        })),
-      };
-
-      const response = await fetch(
-        `${API_BASE}/api/admin/schedule`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(payload),
-        }
-      );
-
-      const data = await response.json();
-
-      if (!response.ok || !data.success) {
-        throw new Error(
-          data.error || `Save failed: HTTP ${response.status}`
-        );
-      }
-
-      setSuccess('Delivery schedule saved successfully.');
-
-      // Reload the saved values from D1
-      const refreshedData = await adminApi(
-        `/api/schedule?province=${encodeURIComponent(selectedGovernorate)}`
-      );
-
-      if (refreshedData.success) {
-        const normalizedDays = WEEKDAYS.map(weekday => {
-          const savedDay = (refreshedData.days || []).find(
-            item => Number(item.weekday) === weekday.id
-          );
-
-          return {
-            weekday: weekday.id,
-            enabled: savedDay ? Boolean(savedDay.enabled) : false,
-            slots: (savedDay?.slots || []).map(slot => ({
-              id: slot.id,
-              start_time: slot.start_time,
-              end_time: slot.end_time,
-              capacity: Number(slot.capacity ?? 4),
-              active: slot.active !== false,
-            })),
-          };
-        });
-
-        setDays(normalizedDays);
-      }
-    } catch (err) {
-      console.error('Save schedule error:', err);
-
-      setScheduleError(
-        err.message || 'Unable to save delivery schedule.'
-      );
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <>
-
-      <s-section heading="Delivery overview">
-        <s-paragraph>
-          Manage delivery days and time slots for every active governorate.
-          Select a governorate to configure its delivery schedule.
-        </s-paragraph>
-
-        <s-grid>
-          <s-grid-item>
-            <s-box padding="base" border="base" borderRadius="base">
-              <s-heading>{governorates.length}</s-heading>
-              <s-text color="subdued">Active governorates</s-text>
-            </s-box>
-          </s-grid-item>
-
-          <s-grid-item>
-            <s-box padding="base" border="base" borderRadius="base">
-              <s-heading>
-                {days.filter(day => day.enabled).length}
-              </s-heading>
-              <s-text color="subdued">Enabled delivery days</s-text>
-            </s-box>
-          </s-grid-item>
-        </s-grid>
-      </s-section>
-
-      <s-section heading="Select governorate">
-        {loadingGovernorates && (
-          <s-banner tone="info">
-            Loading governorates...
-          </s-banner>
-        )}
-
-        {error && (
-          <s-banner tone="critical">
-            {error}
-          </s-banner>
-        )}
-
-        {!loadingGovernorates && !error && (
-          <s-select
-            label="Governorate"
-            value={selectedGovernorate}
-            onChange={event => {
-              const value = readValue(event);
-              setSelectedGovernorate(value);
-            }}
-          >
-            {governorates.map(governorate => (
-              <s-option
-                key={governorate.id}
-                value={governorate.code}
-              >
-                {governorate.name_ar} - {governorate.name_en}
-              </s-option>
-            ))}
-          </s-select>
-        )}
-      </s-section>
-
-      {selectedGovernorate && (
-        <s-section
-          heading={`Weekly schedule - ${selectedName}`}
-        >
-          <s-banner tone="info">
-            Configure delivery days and time slots for {selectedName}.
-          </s-banner>
-
-          {loadingSchedule && (
-            <s-banner tone="info">
-              Loading saved schedule...
-            </s-banner>
-          )}
-
-          {scheduleError && (
-            <s-banner tone="critical">
-              {scheduleError}
-            </s-banner>
-          )}
-
-          {success && (
-            <s-banner tone="success">
-              {success}
-            </s-banner>
-          )}
-
-          {!loadingSchedule && !scheduleError && (
-            <s-stack direction="block" gap="base">
-
-              {WEEKDAYS.map(weekday => {
-                const day = days.find(
-                  item => item.weekday === weekday.id
-                );
-
-                if (!day) return null;
-
-                return (
-                  <s-box
-                    key={weekday.id}
-                    border="base"
-                    borderRadius="base"
-                    padding="base"
-                  >
-                    <s-stack direction="block" gap="base">
-
-                      <s-stack
-                        direction="inline"
-                        alignItems="center"
-                      >
-                        <s-stack direction="block" gap="small">
-                          <s-heading>{weekday.en}</s-heading>
-                          <s-text color="subdued">
-                            {weekday.ar}
-                          </s-text>
-                        </s-stack>
-
-                        <s-spacer />
-
-                        <s-badge
-                          tone={day.enabled ? 'success' : 'neutral'}
-                        >
-                          {day.enabled ? 'Enabled' : 'Disabled'}
-                        </s-badge>
-                      </s-stack>
-
-                      <s-checkbox
-                        label="Enable delivery on this day"
-                        checked={day.enabled}
-                        onChange={event =>
-                          updateDay(
-                            weekday.id,
-                            { enabled: readChecked(event) }
-                          )
-                        }
-                      />
-
-                      {day.enabled && (
-                        <s-stack direction="block" gap="base">
-
-                          <s-heading>Time slots</s-heading>
-
-                          {day.slots.length === 0 && (
-                            <s-banner tone="info">
-                              No slots yet. Add your first delivery slot.
-                            </s-banner>
-                          )}
-
-                          {day.slots.map((slot, index) => (
-                            <s-box
-                              key={`${weekday.id}-${index}`}
-                              padding="base"
-                              background="subdued"
-                              borderRadius="base"
-                            >
-                              <s-stack direction="block" gap="base">
-
-                                <s-stack
-                                  direction="inline"
-                                  alignItems="center"
-                                >
-                                  <s-heading>
-                                    Slot {index + 1}
-                                  </s-heading>
-
-                                  <s-spacer />
-
-                                  <s-button
-                                    variant="tertiary"
-                                    tone="critical"
-                                    onClick={() =>
-                                      deleteSlot(weekday.id, index)
-                                    }
-                                  >
-                                    Delete
-                                  </s-button>
-                                </s-stack>
-
-                                <s-text-field
-                                  label="Start time"
-                                  value={slot.start_time}
-                                  placeholder="09:00"
-                                  onChange={event =>
-                                    updateSlot(
-                                      weekday.id,
-                                      index,
-                                      { start_time: readValue(event) }
-                                    )
-                                  }
-                                />
-
-                                <s-text-field
-                                  label="End time"
-                                  value={slot.end_time}
-                                  placeholder="12:00"
-                                  onChange={event =>
-                                    updateSlot(
-                                      weekday.id,
-                                      index,
-                                      { end_time: readValue(event) }
-                                    )
-                                  }
-                                />
-
-                                <s-number-field
-                                  label="Capacity (orders)"
-                                  value={String(slot.capacity)}
-                                  min={1}
-                                  max={1000}
-                                  step={1}
-                                  onChange={event =>
-                                    updateSlot(
-                                      weekday.id,
-                                      index,
-                                      {
-                                        capacity: Number(readValue(event)),
-                                      }
-                                    )
-                                  }
-                                />
-
-                                <s-checkbox
-                                  label="Slot is active"
-                                  checked={slot.active !== false}
-                                  onChange={event =>
-                                    updateSlot(
-                                      weekday.id,
-                                      index,
-                                      { active: readChecked(event) }
-                                    )
-                                  }
-                                />
-
-                              </s-stack>
-                            </s-box>
-                          ))}
-
-                          <s-button
-                            variant="secondary"
-                            onClick={() => addSlot(weekday.id)}
-                          >
-                            Add time slot
-                          </s-button>
-
-                        </s-stack>
-                      )}
-
-                    </s-stack>
-                  </s-box>
-                );
-              })}
-
-              <s-divider />
-
-              <s-button
-                variant="primary"
-                loading={saving}
-                disabled={saving || !selectedGovernorate}
-                onClick={saveSchedule}
-              >
-                Save delivery schedule
-              </s-button>
-
-            </s-stack>
-          )}
-        </s-section>
-      )}
-    </>
-  );
-}
-
-
-// -----------------------------------------------------------------------------
-// Local Delivery admin workspace
-// -----------------------------------------------------------------------------
-
-// Drivers and dispatch stay in Shipday; there is intentionally no dispatch tab.
-const LOCAL_DELIVERY_TABS = [
-  { id: 'calendar', ar: 'التقويم', en: 'Calendar' },
-  { id: 'bookings', ar: 'الحجوزات', en: 'Bookings' },
-  { id: 'routes', ar: 'الخطوط', en: 'Routes' },
-  { id: 'areas', ar: 'المناطق', en: 'Areas' },
-  { id: 'route-schedule', ar: 'مواعيد الخطوط', en: 'Route schedule' },
-];
-
-async function getAdminToken() {
-  if (
-    typeof shopify === 'undefined' ||
-    !shopify.auth ||
-    typeof shopify.auth.idToken !== 'function'
-  ) {
-    throw new Error('Shopify authentication API is unavailable.');
-  }
-
-  const token = await shopify.auth.idToken();
-  if (!token) throw new Error('Unable to get Shopify authentication token.');
-  return token;
-}
-
-async function adminApi(path, options = {}) {
-  const token = await getAdminToken();
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: {
-      ...(options.headers || {}),
-      Authorization: `Bearer ${token}`,
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-    },
-  });
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data.success) {
-    throw new Error(data.error || `Request failed: HTTP ${response.status}`);
-  }
-  return data;
-}
-
-function LocalDeliveryRoutesTab() {
-  const [routes, setRoutes] = useState([]);
-  const [areas, setAreas] = useState([]);
-  const [selectedRouteId, setSelectedRouteId] = useState('');
-  const [selectedAreaIds, setSelectedAreaIds] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
-  const [showCreate, setShowCreate] = useState(false);
-  const [form, setForm] = useState({
-    code: '',
-    name_ar: '',
-    name_en: '',
-    default_capacity: '30',
-    notes: '',
-  });
-
-  // Read the actual Shopify custom-element values on submit as a fallback
-  // when a web-component change event does not update Preact state.
-  const codeInputRef = useRef(null);
-  const nameArInputRef = useRef(null);
-  const nameEnInputRef = useRef(null);
-  const capacityInputRef = useRef(null);
-  const notesInputRef = useRef(null);
-
-  const selectedRoute = routes.find(route => String(route.id) === String(selectedRouteId));
-
-  async function loadData() {
-    try {
-      setLoading(true);
-      setError('');
-      const [routeData, areaData] = await Promise.all([
-        adminApi('/api/admin/routes'),
-        adminApi('/api/admin/areas'),
-      ]);
-      setRoutes(routeData.routes || []);
-      setAreas(areaData.areas || []);
-      const routeList = routeData.routes || [];
-      const retainedRoute = routeList.find(
-        route => String(route.id) === String(selectedRouteId)
-      );
-      const currentId = String(retainedRoute?.id || routeList[0]?.id || '');
-
-      // Never request route details for a stale ID or when the list is empty.
-      setSelectedRouteId(currentId);
-      if (currentId) {
-        const details = await adminApi(`/api/admin/routes/${currentId}`);
-        setSelectedAreaIds((details.areas || []).map(item => Number(item.area_id)));
-      } else {
-        setSelectedAreaIds([]);
-      }
-    } catch (err) {
-      setError(err.message || 'Unable to load routes.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => { loadData(); }, []);
-
-  async function selectRoute(routeId) {
-    setSelectedRouteId(routeId);
-    setSuccess('');
-    if (!routeId) {
-      setSelectedAreaIds([]);
-      return;
-    }
-    try {
-      const details = await adminApi(`/api/admin/routes/${routeId}`);
-      setSelectedAreaIds((details.areas || []).map(item => Number(item.area_id)));
-    } catch (err) {
-      setError(err.message || 'Unable to load route details.');
-    }
-  }
-
-  async function createRoute() {
-    const formValues = {
-      code: String(codeInputRef.current?.value ?? form.code ?? '').trim(),
-      name_ar: String(nameArInputRef.current?.value ?? form.name_ar ?? '').trim(),
-      name_en: String(nameEnInputRef.current?.value ?? form.name_en ?? '').trim(),
-      default_capacity: String(capacityInputRef.current?.value ?? form.default_capacity ?? '30'),
-      notes: String(notesInputRef.current?.value ?? form.notes ?? '').trim(),
-    };
-
-    // Keep state synchronized with the real values from Shopify's web components.
-    setForm(formValues);
-
-    if (!formValues.code || !formValues.name_ar) {
-      setError('Please enter the route code and Arabic route name.');
-      return;
-    }
-
-    const capacity = Number(formValues.default_capacity);
-    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 10000) {
-      setError('Default capacity must be a whole number between 1 and 10000.');
-      return;
-    }
-
-    try {
-      setSaving(true);
-      setError('');
-      setSuccess('');
-      const data = await adminApi('/api/admin/routes', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...formValues,
-          default_capacity: capacity,
-        }),
-      });
-      setSuccess(`Route ${data.route?.code || ''} created successfully.`);
-      setForm({ code: '', name_ar: '', name_en: '', default_capacity: '30', notes: '' });
-      setShowCreate(false);
-      await loadData();
-      if (data.route?.id) await selectRoute(String(data.route.id));
-    } catch (err) {
-      setError(err.message || 'Unable to create route.');
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function saveAreas() {
-    if (!selectedRouteId) return;
-    try {
-      setSaving(true);
-      setError('');
-      setSuccess('');
-      await adminApi(`/api/admin/routes/${selectedRouteId}/areas`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          areas: selectedAreaIds.map((area_id, index) => ({
-            area_id,
-            stop_order: index + 1,
-          })),
-        }),
-      });
-      setSuccess('Route areas saved successfully.');
-      await loadData();
-    } catch (err) {
-      setError(err.message || 'Unable to save route areas.');
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function toggleArea(areaId, checked) {
-    setSelectedAreaIds(current => {
-      if (checked) return current.includes(areaId) ? current : [...current, areaId];
-      return current.filter(id => id !== areaId);
-    });
-  }
-
-  return (
-    <>
-      <s-section heading="Routes management">
-        <s-stack direction="block" gap="base">
-          <s-text color="subdued">
-            Create delivery routes, then select the areas covered by each route.
-            The same area can be assigned to more than one route.
-          </s-text>
-          <s-stack direction="inline" alignItems="center">
-            <s-heading>{routes.length} routes</s-heading>
-            <s-spacer />
-            <s-button variant="primary" onClick={() => setShowCreate(value => !value)}>
-              {showCreate ? 'Cancel' : 'Create route'}
-            </s-button>
-            <s-button variant="tertiary" onClick={loadData}>Refresh</s-button>
-          </s-stack>
-
-          {error && <s-banner tone="critical">{error}</s-banner>}
-          {success && <s-banner tone="success">{success}</s-banner>}
-          {loading && <s-banner tone="info">Loading routes and areas...</s-banner>}
-
-          {showCreate && (
-            <s-box border="base" borderRadius="base" padding="base">
-              <s-stack direction="block" gap="base">
-                <s-heading>Create new route</s-heading>
-                <s-text-field
-                  label="Route code"
-                  ref={codeInputRef}
-                  value={form.code}
-                  placeholder="CAIRO-EAST"
-                  onInput={event => setForm(current => ({ ...current, code: readValue(event) }))}
-                  onChange={event => setForm(current => ({ ...current, code: readValue(event) }))}
-                />
-                <s-text-field
-                  label="Route name (Arabic)"
-                  ref={nameArInputRef}
-                  value={form.name_ar}
-                  onInput={event => setForm(current => ({ ...current, name_ar: readValue(event) }))}
-                  onChange={event => setForm(current => ({ ...current, name_ar: readValue(event) }))}
-                />
-                <s-text-field
-                  label="Route name (English)"
-                  ref={nameEnInputRef}
-                  value={form.name_en}
-                  onInput={event => setForm(current => ({ ...current, name_en: readValue(event) }))}
-                  onChange={event => setForm(current => ({ ...current, name_en: readValue(event) }))}
-                />
-                <s-number-field
-                  label="Default capacity (orders per slot)"
-                  ref={capacityInputRef}
-                  value={form.default_capacity}
-                  min={1}
-                  max={10000}
-                  onInput={event => setForm(current => ({ ...current, default_capacity: readValue(event) }))}
-                  onChange={event => setForm(current => ({ ...current, default_capacity: readValue(event) }))}
-                />
-                <s-text-field
-                  label="Notes (optional)"
-                  ref={notesInputRef}
-                  value={form.notes}
-                  onInput={event => setForm(current => ({ ...current, notes: readValue(event) }))}
-                  onChange={event => setForm(current => ({ ...current, notes: readValue(event) }))}
-                />
-                <s-button variant="primary" loading={saving} disabled={saving} onClick={createRoute}>
-                  Save route
-                </s-button>
-              </s-stack>
-            </s-box>
-          )}
-
-          {!loading && routes.length === 0 && (
-            <s-banner tone="info">
-              No routes have been created yet. Create your first route to get started.
-            </s-banner>
-          )}
-
-          {!loading && routes.length > 0 && (
-            <>
-              <s-select
-                label="Select route"
-                value={selectedRouteId}
-                onChange={value => selectRoute(readValue(value))}
-              >
-                {routes.map(route => (
-                  <s-option key={route.id} value={String(route.id)}>
-                    {route.code} — {route.name_ar}
-                  </s-option>
-                ))}
-              </s-select>
-
-              {selectedRoute && (
-                <s-box border="base" borderRadius="base" padding="base">
-                  <s-stack direction="block" gap="base">
-                    <s-stack direction="inline" alignItems="center">
-                      <s-heading>{selectedRoute.name_ar}</s-heading>
-                      <s-spacer />
-                      <s-badge tone={selectedRoute.active ? 'success' : 'warning'}>
-                        {selectedRoute.active ? 'Active' : 'Inactive'}
-                      </s-badge>
-                    </s-stack>
-                    <s-text color="subdued">
-                      {selectedRoute.code} · Capacity {selectedRoute.default_capacity} orders per slot · {selectedRoute.areas_count || 0} assigned areas
-                    </s-text>
-                    <s-divider />
-                    <s-heading>Areas covered by this route</s-heading>
-                    {areas.length === 0 && (
-                      <s-banner tone="warning">
-                        No active areas found. Add areas from the Areas tab first.
-                      </s-banner>
-                    )}
-                    {areas.map(area => (
-                      <s-checkbox
-                        key={area.id}
-                        label={`${area.name_ar}${area.name_en ? ` — ${area.name_en}` : ''} (${area.governorate_name_ar || ''})`}
-                        checked={selectedAreaIds.includes(Number(area.id))}
-                        onChange={value => toggleArea(Number(area.id), readChecked(value))}
-                      />
-                    ))}
-                    <s-button variant="primary" loading={saving} disabled={saving} onClick={saveAreas}>
-                      Save assigned areas
-                    </s-button>
-                  </s-stack>
-                </s-box>
-              )}
-            </>
-          )}
-        </s-stack>
-      </s-section>
-    </>
-  );
-}
-
-function LocalDeliveryAreasTab() {
-  const [areas, setAreas] = useState([]);
-  const [governorates, setGovernorates] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
-  const [form, setForm] = useState({
-    governorate_id: '',
-    parent_area_id: '',
-    name_ar: '',
-    name_en: '',
-    area_type: 'city',
-  });
-
-  async function loadData() {
-    try {
-      setLoading(true);
-      setError('');
-      const [areaData, governorateResponse] = await Promise.all([
-        adminApi('/api/admin/areas'),
-        adminApi('/api/governorates'),
-      ]);
-      if (!governorateResponse.success) {
-        throw new Error(governorateResponse.error || 'Unable to load governorates.');
-      }
-      setAreas(areaData.areas || []);
-      setGovernorates(governorateResponse.governorates || []);
-      setForm(current => ({
-        ...current,
-        governorate_id: current.governorate_id || String(governorateResponse.governorates?.[0]?.id || ''),
-      }));
-    } catch (err) {
-      setError(err.message || 'Unable to load areas.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => { loadData(); }, []);
-
-  async function createArea() {
-    try {
-      setSaving(true);
-      setError('');
-      setSuccess('');
-      await adminApi('/api/admin/areas', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...form,
-          governorate_id: Number(form.governorate_id),
-          parent_area_id: form.parent_area_id ? Number(form.parent_area_id) : null,
-        }),
-      });
-      setSuccess('Area created successfully.');
-      setForm(current => ({ ...current, parent_area_id: '', name_ar: '', name_en: '' }));
-      await loadData();
-    } catch (err) {
-      setError(err.message || 'Unable to create area.');
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  const parentOptions = areas.filter(area =>
-    String(area.governorate_id) === String(form.governorate_id)
-  );
-
-  return (
-    <>
-      <s-section heading="Areas management">
-        <s-stack direction="block" gap="base">
-          <s-text color="subdued">
-            Build your delivery geography. Areas can be cities, markaz, districts or villages and can later be assigned to multiple routes.
-          </s-text>
-          <s-stack direction="inline" alignItems="center">
-            <s-heading>{areas.length} active areas</s-heading>
-            <s-spacer />
-            <s-button variant="tertiary" onClick={loadData}>Refresh</s-button>
-          </s-stack>
-          {error && <s-banner tone="critical">{error}</s-banner>}
-          {success && <s-banner tone="success">{success}</s-banner>}
-          {loading && <s-banner tone="info">Loading areas...</s-banner>}
-
-          <s-box border="base" borderRadius="base" padding="base">
-            <s-stack direction="block" gap="base">
-              <s-heading>Add new area</s-heading>
-              <s-select
-                label="Governorate"
-                value={form.governorate_id}
-                onChange={value => setForm(current => ({
-                  ...current,
-                  governorate_id: readValue(value),
-                  parent_area_id: '',
-                }))}
-              >
-                {governorates.map(governorate => (
-                  <s-option key={governorate.id} value={String(governorate.id)}>
-                    {governorate.name_ar} — {governorate.name_en}
-                  </s-option>
-                ))}
-              </s-select>
-              <s-select
-                label="Parent area (optional)"
-                value={form.parent_area_id}
-                onChange={value => setForm(current => ({ ...current, parent_area_id: readValue(value) }))}
-              >
-                <s-option value="">No parent area</s-option>
-                {parentOptions.map(area => (
-                  <s-option key={area.id} value={String(area.id)}>
-                    {area.name_ar}
-                  </s-option>
-                ))}
-              </s-select>
-              <s-select
-                label="Area type"
-                value={form.area_type}
-                onChange={value => setForm(current => ({ ...current, area_type: readValue(value) }))}
-              >
-                <s-option value="city">City</s-option>
-                <s-option value="markaz">Markaz</s-option>
-                <s-option value="district">District</s-option>
-                <s-option value="village">Village</s-option>
-              </s-select>
-              <s-text-field
-                label="Area name (Arabic)"
-                value={form.name_ar}
-                onChange={value => setForm(current => ({ ...current, name_ar: readValue(value) }))}
-              />
-              <s-text-field
-                label="Area name (English)"
-                value={form.name_en}
-                onChange={value => setForm(current => ({ ...current, name_en: readValue(value) }))}
-              />
-              <s-button variant="primary" loading={saving} disabled={saving || !form.governorate_id || !form.name_ar.trim()} onClick={createArea}>
-                Add area
-              </s-button>
-            </s-stack>
-          </s-box>
-
-          <s-heading>Existing areas</s-heading>
-          {!loading && areas.length === 0 && (
-            <s-banner tone="info">No areas created yet. Add the first area above.</s-banner>
-          )}
-          {areas.map(area => (
-            <s-box key={area.id} border="base" borderRadius="base" padding="small">
-              <s-stack direction="inline" alignItems="center">
-                <s-stack direction="block" gap="none">
-                  <s-text>{area.name_ar}{area.name_en ? ` — ${area.name_en}` : ''}</s-text>
-                  <s-text color="subdued" size="small">
-                    {area.governorate_name_ar} · {area.area_type}
-                  </s-text>
-                </s-stack>
-                <s-spacer />
-                <s-badge>{area.id}</s-badge>
-              </s-stack>
-            </s-box>
-          ))}
-        </s-stack>
-      </s-section>
-    </>
-  );
-}
-
-function LocalDeliveryRouteScheduleTab() {
-  const [routes, setRoutes] = useState([]);
-  const [selectedRouteId, setSelectedRouteId] = useState('');
-  const [selectedRoute, setSelectedRoute] = useState(null);
-  const [days, setDays] = useState(emptyDays());
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
-
-  async function loadRoutes(preferredId = selectedRouteId) {
-    try {
-      setLoading(true);
-      setError('');
-      const data = await adminApi('/api/admin/routes');
-      const list = data.routes || [];
-      setRoutes(list);
-      const current = list.find(item => String(item.id) === String(preferredId)) || list[0] || null;
-      setSelectedRouteId(current ? String(current.id) : '');
-      if (current) await loadRouteSchedule(String(current.id));
-      else {
-        setSelectedRoute(null);
-        setDays(emptyDays());
-      }
-    } catch (err) {
-      setError(err.message || 'Unable to load routes.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function loadRouteSchedule(routeId) {
-    if (!routeId) return;
-    const data = await adminApi(`/api/admin/routes/${routeId}`);
-    setSelectedRoute(data.route || null);
-    const savedDays = data.days || [];
-    setDays(WEEKDAYS.map(weekday => {
-      const saved = savedDays.find(item => Number(item.weekday) === weekday.id);
-      return {
-        weekday: weekday.id,
-        enabled: Boolean(saved?.enabled),
-        slots: (saved?.slots || []).map(slot => ({
-          id: slot.id,
-          start_time: slot.start_time,
-          end_time: slot.end_time,
-          capacity_override: slot.capacity_override == null ? null : Number(slot.capacity_override),
-          active: Boolean(slot.active),
-        })),
-      };
-    }));
-  }
-
-  useEffect(() => { loadRoutes(''); }, []);
-
-  async function selectRoute(routeId) {
-    setSelectedRouteId(routeId);
-    setSuccess('');
-    setError('');
-    if (!routeId) {
-      setSelectedRoute(null);
-      setDays(emptyDays());
-      return;
-    }
-    try {
-      setLoading(true);
-      await loadRouteSchedule(routeId);
-    } catch (err) {
-      setError(err.message || 'Unable to load this route schedule.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  function updateDay(weekday, patch) {
-    setDays(current => current.map(day => day.weekday === weekday ? { ...day, ...patch } : day));
-  }
-
-  function updateSlot(weekday, index, patch) {
-    setDays(current => current.map(day => day.weekday === weekday
-      ? { ...day, slots: day.slots.map((slot, slotIndex) => slotIndex === index ? { ...slot, ...patch } : slot) }
-      : day));
-  }
-
-  function addSlot(weekday) {
-    setDays(current => current.map(day => day.weekday === weekday
-      ? { ...day, enabled: true, slots: [...day.slots, { start_time: '09:00', end_time: '12:00', capacity_override: null, active: true }] }
-      : day));
-  }
-
-  function deleteSlot(weekday, index) {
-    setDays(current => current.map(day => day.weekday === weekday
-      ? { ...day, slots: day.slots.filter((slot, slotIndex) => slotIndex !== index) }
-      : day));
-  }
-
-  async function saveSchedule() {
-    if (!selectedRouteId) return;
-    try {
-      setSaving(true);
-      setError('');
-      setSuccess('');
-      const payload = {
-        days: days.map(day => ({
-          weekday: day.weekday,
-          enabled: Boolean(day.enabled),
-          slots: day.slots.map(slot => ({
-            ...(slot.id ? { id: Number(slot.id) } : {}),
-            start_time: slot.start_time,
-            end_time: slot.end_time,
-            capacity_override: slot.capacity_override == null || slot.capacity_override === '' ? null : Number(slot.capacity_override),
-            active: Boolean(slot.active),
-          })),
-        })),
-      };
-      await adminApi(`/api/admin/routes/${selectedRouteId}/schedule`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      await loadRouteSchedule(selectedRouteId);
-      setSuccess('Route schedule saved successfully.');
-    } catch (err) {
-      setError(err.message || 'Unable to save route schedule.');
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <s-section heading="Route delivery schedule">
-      <s-stack direction="block" gap="base">
-        <s-text color="subdued">
-          Set delivery days, time slots and capacity separately for each route. The legacy governorate schedule remains unchanged.
-        </s-text>
-        {error && <s-banner tone="critical">{error}</s-banner>}
-        {success && <s-banner tone="success">{success}</s-banner>}
-        {loading && <s-banner tone="info">Loading route schedule...</s-banner>}
-        {!loading && routes.length === 0 && (
-          <s-banner tone="info">Create a delivery route first, then configure its schedule here.</s-banner>
-        )}
-        {routes.length > 0 && (
-          <>
-            <s-select label="Select route" value={selectedRouteId} onChange={value => selectRoute(readValue(value))}>
-              {routes.map(route => <s-option key={route.id} value={String(route.id)}>{route.code} — {route.name_ar}</s-option>)}
-            </s-select>
-            {selectedRoute && (
-              <>
-                <s-banner tone="info">
-                  Empty slot capacity uses the route default: {selectedRoute.default_capacity} orders. Capacity is shared across all areas assigned to this route.
-                </s-banner>
-                {WEEKDAYS.map(weekday => {
-                  const day = days.find(item => item.weekday === weekday.id) || { enabled: false, slots: [] };
-                  return (
-                    <s-box key={weekday.id} border="base" borderRadius="base" padding="base">
-                      <s-stack direction="block" gap="base">
-                        <s-stack direction="inline" alignItems="center">
-                          <s-stack direction="block" gap="none">
-                            <s-heading>{weekday.en}</s-heading>
-                            <s-text color="subdued">{weekday.ar}</s-text>
-                          </s-stack>
-                          <s-spacer />
-                          <s-badge tone={day.enabled ? 'success' : 'neutral'}>{day.enabled ? 'Enabled' : 'Disabled'}</s-badge>
-                        </s-stack>
-                        <s-checkbox label="Enable delivery on this day" checked={day.enabled} onChange={value => updateDay(weekday.id, { enabled: readChecked(value) })} />
-                        {day.enabled && (
-                          <s-stack direction="block" gap="base">
-                            {day.slots.length === 0 && <s-banner tone="info">No slots configured for this day.</s-banner>}
-                            {day.slots.map((slot, index) => (
-                              <s-box key={`${weekday.id}-${slot.id || 'new'}-${index}`} padding="base" background="subdued" borderRadius="base">
-                                <s-stack direction="block" gap="base">
-                                  <s-stack direction="inline" alignItems="center">
-                                    <s-heading>Slot {index + 1}</s-heading>
-                                    <s-spacer />
-                                    <s-button variant="tertiary" tone="critical" onClick={() => deleteSlot(weekday.id, index)}>Remove</s-button>
-                                  </s-stack>
-                                  <s-text-field label="Start time" value={slot.start_time} placeholder="09:00" onChange={value => updateSlot(weekday.id, index, { start_time: readValue(value) })} />
-                                  <s-text-field label="End time" value={slot.end_time} placeholder="12:00" onChange={value => updateSlot(weekday.id, index, { end_time: readValue(value) })} />
-                                  <s-checkbox label="Use route default capacity" checked={slot.capacity_override == null} onChange={value => updateSlot(weekday.id, index, { capacity_override: readChecked(value) ? null : Number(selectedRoute.default_capacity) })} />
-                                  <s-number-field label="Capacity (orders)" value={String(slot.capacity_override == null ? selectedRoute.default_capacity : slot.capacity_override)} min={1} max={10000} step={1} disabled={slot.capacity_override == null} onChange={value => updateSlot(weekday.id, index, { capacity_override: Number(readValue(value)) })} />
-                                  <s-checkbox label="Slot is active" checked={slot.active !== false} onChange={value => updateSlot(weekday.id, index, { active: readChecked(value) })} />
-                                </s-stack>
-                              </s-box>
-                            ))}
-                            <s-button variant="secondary" onClick={() => addSlot(weekday.id)}>Add time slot</s-button>
-                          </s-stack>
-                        )}
-                      </s-stack>
-                    </s-box>
-                  );
-                })}
-                <s-button variant="primary" loading={saving} disabled={saving || loading} onClick={saveSchedule}>Save route schedule</s-button>
-              </>
-            )}
-          </>
-        )}
-      </s-stack>
-    </s-section>
-  );
-}
+// Delivery Management: capacity calendar, bookings and setup (routes, areas,
+// schedules). Setup uses the existing admin APIs unchanged; drivers stay in Shipday.
+import { useEffect, useState } from 'preact/hooks';
+import { useLocation } from 'preact-iso';
+import { api, loadMe, orderNumericId } from '../lib/api.js';
+import { tr, ltr, lang, formatDay, statusLabel, statusTone, typeLabel } from '../lib/i18n.js';
+import { Page, Card, Button, Badge, Alert, Tabs, Field, Input, Select, Switch, Empty, Skeleton, Icon, Modal, toast, useAction } from '../ui/kit.jsx';
+
+const WEEKDAYS = [6, 0, 1, 2, 3, 4, 5];
+const WD_AR = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+const WD_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const wdName = d => (lang.value === 'ar' ? WD_AR : WD_EN)[d];
+
+function todayCairo() { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()); }
+function addDays(iso, n) { const d = new Date(`${iso}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+const put = (path, body) => api(path, { method: 'PUT', body });
+const post = (path, body) => api(path, { method: 'POST', body });
 
 export default function DeliveryPage() {
-  const [activeTab, setActiveTab] = useState('calendar');
-
+  const [tab, setTab] = useState('calendar');
+  const [perms, setPerms] = useState([]);
+  useEffect(() => { loadMe().then(me => setPerms(me.permissions || [])).catch(() => {}); }, []);
+  const canSetup = perms.includes('delivery.schedule.manage');
+  const tabs = [
+    { value: 'calendar', label: tr('سعة التوصيل', 'Capacity') },
+    { value: 'bookings', label: tr('الحجوزات', 'Bookings') },
+    ...(canSetup ? [
+      { value: 'routes', label: tr('الخطوط', 'Routes') },
+      { value: 'areas', label: tr('المناطق', 'Areas') },
+      { value: 'schedule', label: tr('المواعيد', 'Schedules') },
+    ] : []),
+  ];
   return (
-    <s-page heading={tr('التوصيل', 'Delivery')}>
-      <LanguageSwitch slot="secondary-actions" />
-      <s-section>
-        <s-stack direction="block" gap="base">
-          <s-text color="subdued">
-            {tr('سعة الخطوط والحجوزات وإعداد الخطوط والمناطق والمواعيد. السائقون والتوزيع في Shipday.', 'Route capacity, bookings, and setup of routes, areas and schedules. Drivers and dispatch stay in Shipday.')}
-          </s-text>
-          <div style={{ display: 'flex', gap: '6px', overflowX: 'auto' }}>
-            {LOCAL_DELIVERY_TABS.map(tab => (
-              <s-button
-                key={tab.id}
-                variant={activeTab === tab.id ? 'primary' : 'tertiary'}
-                onClick={() => setActiveTab(tab.id)}
-              >
-                {tr(tab.ar, tab.en)}
-              </s-button>
+    <Page title={tr('التوصيل', 'Delivery')} subtitle={tr('تقويم واحد مشترك لـ GDL والسريع. السائقون في Shipday.', 'One shared calendar for Local GDL and Express. Drivers stay in Shipday.')}>
+      <Tabs value={tab} onChange={setTab} items={tabs} />
+      {tab === 'calendar' && <CapacityTab />}
+      {tab === 'bookings' && <BookingsTab />}
+      {tab === 'routes' && <RoutesTab />}
+      {tab === 'areas' && <AreasTab />}
+      {tab === 'schedule' && <ScheduleTab />}
+    </Page>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Capacity calendar
+// ---------------------------------------------------------------------------
+
+function CapacityTab() {
+  const [from, setFrom] = useState(todayCairo());
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState(null);
+  useEffect(() => {
+    setData(null); setError('');
+    api('/api/delivery/calendar', { query: { from, days: 7 } }).then(setData).catch(e => setError(e.message));
+  }, [from]);
+  const days = Array.from({ length: 7 }, (_, i) => addDays(from, i));
+  return (
+    <div className="ao-stack" style={{ gap: '16px' }}>
+      <div className="ao-row ao-row--between">
+        <div className="ao-row">
+          <Button icon="back" onClick={() => setFrom(addDays(from, -7))} aria-label={tr('الأسبوع السابق', 'Previous week')} />
+          <span className="ao-strong">{formatDay(days[0])} – {formatDay(days[6])}</span>
+          <Button icon="chevron" onClick={() => setFrom(addDays(from, 7))} aria-label={tr('الأسبوع التالي', 'Next week')} />
+        </div>
+        <Button variant="plain" onClick={() => setFrom(todayCairo())}>{tr('اليوم', 'Today')}</Button>
+      </div>
+      {error && <Alert tone="critical">{error}</Alert>}
+      {!data && !error && <Card><Skeleton lines={5} /></Card>}
+      {data && !data.routes.length && <Card><Empty icon="truck" title={tr('لا توجد خطوط نشطة', 'No active routes')}>{tr('أضف خطاً ومواعيد من تبويب الخطوط.', 'Add a route and schedule in the Routes tab.')}</Empty></Card>}
+      {data && data.routes.map(route => (
+        <Card key={route.id} title={<div className="ao-row"><span className="ao-strong">{route.code}</span><span className="ao-muted ao-small">{lang.value === 'ar' ? route.name_ar : (route.name_en || route.name_ar)}</span></div>}>
+          <div className="ao-cal__grid">
+            {days.map(d => {
+              const day = route.dates.find(x => x.date === d);
+              const cap = day ? day.slots.reduce((n, s) => n + s.capacity, 0) : 0;
+              const booked = day ? day.slots.reduce((n, s) => n + s.booked, 0) : 0;
+              const pct = cap ? Math.round((booked / cap) * 100) : 0;
+              const state = !day ? 'closed' : booked >= cap ? 'full' : 'open';
+              const isSel = selected && selected.date === d && selected.routeId === route.id;
+              return (
+                <button key={d} type="button" className={`ao-day is-${state} ${isSel ? 'is-selected' : ''}`} disabled={!day}
+                  onClick={() => setSelected({ date: d, routeId: route.id, code: route.code })}>
+                  <span className="ao-small ao-muted">{new Date(`${d}T00:00:00Z`).toLocaleDateString(lang.value === 'ar' ? 'ar-EG' : 'en-GB', { timeZone: 'UTC', weekday: 'short', day: 'numeric' })}</span>
+                  <span className="ao-day__num" dir="ltr">{day ? `${booked}/${cap}` : '—'}</span>
+                  {day && <span className="ao-meter" style={{ width: '80%' }}><i className={pct >= 100 ? 'is-full' : pct >= 75 ? 'is-warn' : ''} style={{ width: `${Math.min(100, pct)}%` }} /></span>}
+                </button>
+              );
+            })}
+          </div>
+          {selected && selected.routeId === route.id && <div style={{ marginTop: '12px' }}><BookingList date={selected.date} routeId={route.id} /></div>}
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function BookingList({ date, routeId, type }) {
+  const location = useLocation();
+  const [rows, setRows] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    setRows(null);
+    api('/api/delivery/bookings', { query: { date, routeId } }).then(r => setRows(r.bookings || [])).catch(e => setError(e.message));
+  }, [date, routeId]);
+  if (error) return <Alert tone="critical">{error}</Alert>;
+  if (!rows) return <Skeleton lines={3} />;
+  const list = type ? rows.filter(b => b.booking_type === type) : rows;
+  if (!list.length) return <Empty icon="calendar" title={tr('لا توجد حجوزات', 'No bookings')} />;
+  return (
+    <div className="ao-list" style={{ border: '1px solid var(--c-line)', borderRadius: '10px' }}>
+      {list.map(b => (
+        <button key={b.id} type="button" className="ao-item" onClick={() => location.route(`/orders/${orderNumericId(b.shopify_order_id)}`)}>
+          <span className="ao-item__main">
+            <span className="ao-item__title">{ltr(b.order_name || `#${orderNumericId(b.shopify_order_id)}`)}<Badge tone="info" plain>{typeLabel(b.booking_type || 'gdl')}</Badge></span>
+            <span className="ao-item__meta">{formatDay(b.delivery_date)} · {ltr(`${b.start_time}–${b.end_time}`)} · {b.route_code} · {b.area_name_ar}</span>
+          </span>
+          <Badge tone={statusTone(b.fulfillment_status)}>{statusLabel(b.fulfillment_status)}</Badge>
+          <Icon name="chevron" className="ao-chev" />
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function BookingsTab() {
+  const [date, setDate] = useState(todayCairo());
+  const [routes, setRoutes] = useState([]);
+  const [routeId, setRouteId] = useState('');
+  const [type, setType] = useState('');
+  useEffect(() => { api('/api/delivery/calendar', { query: { days: 1 } }).then(r => setRoutes(r.routes || [])).catch(() => {}); }, []);
+  return (
+    <div className="ao-stack" style={{ gap: '16px' }}>
+      <Card>
+        <div style={{ display: 'grid', gap: '12px', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 180px), 1fr))' }}>
+          <Field label={tr('التاريخ', 'Date')}><Input type="date" value={date} onInput={e => setDate(e.currentTarget.value)} /></Field>
+          <Field label={tr('الخط', 'Route')}><Select value={routeId} onChange={e => setRouteId(e.currentTarget.value)} options={[{ value: '', label: tr('كل الخطوط', 'All routes') }, ...routes.map(r => ({ value: String(r.id), label: r.code }))]} /></Field>
+          <Field label={tr('النوع', 'Type')}><Select value={type} onChange={e => setType(e.currentTarget.value)} options={[{ value: '', label: tr('الكل', 'All') }, { value: 'gdl', label: typeLabel('gdl') }, { value: 'express', label: typeLabel('express') }]} /></Field>
+        </div>
+      </Card>
+      <BookingList date={date} routeId={routeId || undefined} type={type || undefined} />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Setup: routes
+// ---------------------------------------------------------------------------
+
+function RoutesTab() {
+  const [routes, setRoutes] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState('');
+  async function load() {
+    try { setError(''); setRoutes((await api('/api/admin/routes')).routes || []); } catch (e) { setError(e.message); setRoutes([]); }
+  }
+  useEffect(() => { load(); }, []);
+  if (selected) return <RouteEditor routeId={selected} onBack={() => { setSelected(null); load(); }} />;
+  return (
+    <div className="ao-stack" style={{ gap: '16px' }}>
+      <div className="ao-row ao-row--end"><Button variant="primary" onClick={() => setCreating(true)}>{tr('خط جديد', 'New route')}</Button></div>
+      {error && <Alert tone="critical">{error}</Alert>}
+      <Card flush>
+        {!routes && <div style={{ padding: '16px' }}><Skeleton lines={4} /></div>}
+        {routes && !routes.length && <Empty icon="truck" title={tr('لا توجد خطوط', 'No routes yet')} />}
+        {routes && routes.length > 0 && (
+          <div className="ao-list">
+            {routes.map(r => (
+              <button key={r.id} type="button" className="ao-item" onClick={() => setSelected(r.id)}>
+                <span className="ao-item__main">
+                  <span className="ao-item__title">{r.code} <span className="ao-muted" style={{ fontWeight: 400 }}>{lang.value === 'ar' ? r.name_ar : (r.name_en || r.name_ar)}</span></span>
+                  <span className="ao-item__meta">{tr('السعة الافتراضية', 'Default capacity')} {r.default_capacity} · {r.areas_count} {tr('منطقة', 'areas')} · {r.enabled_days_count} {tr('أيام عمل', 'working days')}</span>
+                </span>
+                <Badge tone={r.active ? 'success' : 'neutral'}>{r.active ? tr('نشط', 'Active') : tr('متوقف', 'Inactive')}</Badge>
+                <Icon name="chevron" className="ao-chev" />
+              </button>
             ))}
           </div>
-        </s-stack>
-      </s-section>
+        )}
+      </Card>
+      {creating && <RouteCreate onClose={() => setCreating(false)} onCreated={id => { setCreating(false); setSelected(id); }} />}
+    </div>
+  );
+}
 
-      {activeTab === 'calendar' && <CalendarTab />}
-      {activeTab === 'bookings' && <BookingsTab />}
-      {activeTab === 'routes' && <LocalDeliveryRoutesTab />}
-      {activeTab === 'areas' && <LocalDeliveryAreasTab />}
-      {activeTab === 'route-schedule' && <LocalDeliveryRouteScheduleTab />}
-    </s-page>
+function RouteCreate({ onClose, onCreated }) {
+  const [f, setF] = useState({ code: '', name_ar: '', name_en: '', default_capacity: 30 });
+  const action = useAction();
+  return (
+    <Modal title={tr('خط توصيل جديد', 'New delivery route')} onClose={onClose} actions={<>
+      <Button onClick={onClose}>{tr('رجوع', 'Back')}</Button>
+      <Button variant="primary" busy={action.busy === 'c'} disabled={!f.code.trim() || !f.name_ar.trim()} onClick={async () => {
+        const r = await action.run('c', () => post('/api/admin/routes', { ...f, default_capacity: Number(f.default_capacity) }), { success: tr('تم إنشاء الخط', 'Route created') });
+        if (r?.route) onCreated(r.route.id);
+      }}>{tr('إنشاء', 'Create')}</Button>
+    </>}>
+      <div className="ao-stack">
+        {action.error && <Alert tone="critical">{action.error}</Alert>}
+        <Field label={tr('الكود', 'Code')} hint="ALEX-20"><Input value={f.code} onInput={e => setF({ ...f, code: e.currentTarget.value })} /></Field>
+        <Field label={tr('الاسم بالعربية', 'Arabic name')}><Input value={f.name_ar} onInput={e => setF({ ...f, name_ar: e.currentTarget.value })} /></Field>
+        <Field label={tr('الاسم بالإنجليزية', 'English name')}><Input value={f.name_en} onInput={e => setF({ ...f, name_en: e.currentTarget.value })} /></Field>
+        <Field label={tr('السعة الافتراضية لكل موعد', 'Default capacity per slot')}><Input type="number" min="1" value={f.default_capacity} onInput={e => setF({ ...f, default_capacity: e.currentTarget.value })} /></Field>
+      </div>
+    </Modal>
+  );
+}
+
+function RouteEditor({ routeId, onBack }) {
+  const [data, setData] = useState(null);
+  const [form, setForm] = useState(null);
+  const [areas, setAreas] = useState([]);
+  const [allAreas, setAllAreas] = useState([]);
+  const [addArea, setAddArea] = useState('');
+  const action = useAction();
+  async function load() {
+    const d = await api(`/api/admin/routes/${routeId}`);
+    setData(d);
+    setForm({ name_ar: d.route.name_ar, name_en: d.route.name_en || '', default_capacity: d.route.default_capacity, active: Boolean(d.route.active) });
+    setAreas((d.areas || []).filter(a => a.assignment_active).map(a => ({ area_id: a.area_id, name: a.name_ar, gov: a.governorate_name_ar })));
+  }
+  useEffect(() => { load().catch(e => action.setError(e.message)); api('/api/admin/areas').then(r => setAllAreas(r.areas || [])).catch(() => {}); }, [routeId]);
+  if (!data || !form) return <Card><Skeleton lines={5} /></Card>;
+  const available = allAreas.filter(a => !areas.some(x => x.area_id === a.id));
+  return (
+    <div className="ao-stack" style={{ gap: '16px' }}>
+      <div><Button icon="back" variant="plain" onClick={onBack}>{tr('كل الخطوط', 'All routes')}</Button></div>
+      {action.error && <Alert tone="critical">{action.error}</Alert>}
+      <Card title={`${data.route.code}`}>
+        <div className="ao-stack">
+          <div style={{ display: 'grid', gap: '12px', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))' }}>
+            <Field label={tr('الاسم بالعربية', 'Arabic name')}><Input value={form.name_ar} onInput={e => setForm({ ...form, name_ar: e.currentTarget.value })} /></Field>
+            <Field label={tr('الاسم بالإنجليزية', 'English name')}><Input value={form.name_en} onInput={e => setForm({ ...form, name_en: e.currentTarget.value })} /></Field>
+            <Field label={tr('السعة الافتراضية', 'Default capacity')}><Input type="number" min="1" value={form.default_capacity} onInput={e => setForm({ ...form, default_capacity: e.currentTarget.value })} /></Field>
+          </div>
+          <div className="ao-row ao-row--between">
+            <Switch checked={form.active} onChange={v => setForm({ ...form, active: v })} label={tr('الخط نشط', 'Route active')} />
+            <Button variant="primary" busy={action.busy === 's'} onClick={() => action.run('s', () => put(`/api/admin/routes/${routeId}`, { ...form, default_capacity: Number(form.default_capacity) }))}>{tr('حفظ', 'Save')}</Button>
+          </div>
+        </div>
+      </Card>
+      <Card title={tr('المناطق بترتيب التوقف', 'Areas in stop order')}>
+        <div className="ao-stack">
+          {!areas.length && <span className="ao-muted">{tr('لا توجد مناطق بعد', 'No areas yet')}</span>}
+          {areas.map((a, i) => (
+            <div key={a.area_id} className="ao-row ao-row--between" style={{ paddingBlock: '6px', borderBlockStart: i ? '1px solid var(--c-line)' : 0 }}>
+              <span className="ao-row"><Badge plain>{i + 1}</Badge><span className="ao-strong">{a.name}</span><span className="ao-small ao-muted">{a.gov}</span></span>
+              <span className="ao-row">
+                <Button variant="plain" disabled={i === 0} onClick={() => { const n = [...areas]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; setAreas(n); }} aria-label={tr('أعلى', 'Up')}>↑</Button>
+                <Button variant="danger-plain" onClick={() => setAreas(areas.filter(x => x.area_id !== a.area_id))}>{tr('إزالة', 'Remove')}</Button>
+              </span>
+            </div>
+          ))}
+          <div className="ao-row" style={{ flexWrap: 'nowrap' }}>
+            <Select value={addArea} onChange={e => setAddArea(e.currentTarget.value)} options={[{ value: '', label: tr('أضف منطقة', 'Add an area') }, ...available.map(a => ({ value: String(a.id), label: `${a.name_ar} · ${a.governorate_name_ar}` }))]} />
+            <Button disabled={!addArea} onClick={() => { const a = allAreas.find(x => String(x.id) === addArea); setAreas([...areas, { area_id: a.id, name: a.name_ar, gov: a.governorate_name_ar }]); setAddArea(''); }}>{tr('إضافة', 'Add')}</Button>
+          </div>
+          <div className="ao-row ao-row--end">
+            <Button variant="primary" busy={action.busy === 'a'} onClick={() => action.run('a', () => put(`/api/admin/routes/${routeId}/areas`, { areas: areas.map((a, i) => ({ area_id: a.area_id, stop_order: i + 1 })) }))}>{tr('حفظ المناطق', 'Save areas')}</Button>
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Setup: areas
+// ---------------------------------------------------------------------------
+
+function AreasTab() {
+  const [govs, setGovs] = useState([]);
+  const [gov, setGov] = useState('');
+  const [areas, setAreas] = useState(null);
+  const [creating, setCreating] = useState(false);
+  async function load(g = gov) {
+    setAreas(null);
+    try { setAreas((await api('/api/admin/areas', { query: { governorate_id: g || undefined } })).areas || []); } catch { setAreas([]); }
+  }
+  useEffect(() => { api('/api/governorates').then(r => setGovs(r.governorates || [])).catch(() => {}); load(''); }, []);
+  return (
+    <div className="ao-stack" style={{ gap: '16px' }}>
+      <div className="ao-row ao-row--between">
+        <div style={{ minWidth: '220px', flex: '1 1 220px', maxWidth: '360px' }}>
+          <Select value={gov} onChange={e => { setGov(e.currentTarget.value); load(e.currentTarget.value); }} aria-label={tr('المحافظة', 'Governorate')}
+            options={[{ value: '', label: tr('كل المحافظات', 'All governorates') }, ...govs.map(g => ({ value: String(g.id), label: g.name_ar }))]} />
+        </div>
+        <Button variant="primary" onClick={() => setCreating(true)}>{tr('منطقة جديدة', 'New area')}</Button>
+      </div>
+      <Card flush>
+        {!areas && <div style={{ padding: '16px' }}><Skeleton lines={4} /></div>}
+        {areas && !areas.length && <Empty title={tr('لا توجد مناطق', 'No areas')} />}
+        {areas && areas.length > 0 && (
+          <table className="ao-table ao-table--cards">
+            <thead><tr><th>{tr('المنطقة', 'Area')}</th><th>{tr('المحافظة', 'Governorate')}</th><th>{tr('النوع', 'Type')}</th></tr></thead>
+            <tbody>{areas.map(a => (
+              <tr key={a.id} style={{ cursor: 'default' }}>
+                <td className="ao-td-primary"><span className="ao-strong">{a.name_ar}</span><span className="ao-muted ao-small">{a.name_en || ''}</span></td>
+                <td data-label={tr('المحافظة', 'Governorate')}>{a.governorate_name_ar}</td>
+                <td data-label={tr('النوع', 'Type')}>{a.area_type}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        )}
+      </Card>
+      {creating && <AreaCreate govs={govs} onClose={() => setCreating(false)} onCreated={() => { setCreating(false); load(); }} />}
+    </div>
+  );
+}
+
+function AreaCreate({ govs, onClose, onCreated }) {
+  const [f, setF] = useState({ governorate_id: '', name_ar: '', name_en: '', area_type: 'district' });
+  const action = useAction();
+  return (
+    <Modal title={tr('منطقة جديدة', 'New area')} onClose={onClose} actions={<>
+      <Button onClick={onClose}>{tr('رجوع', 'Back')}</Button>
+      <Button variant="primary" busy={action.busy === 'c'} disabled={!f.governorate_id || !f.name_ar.trim()} onClick={async () => {
+        const r = await action.run('c', () => post('/api/admin/areas', { ...f, governorate_id: Number(f.governorate_id) }), { success: tr('تمت إضافة المنطقة', 'Area added') });
+        if (r?.area) onCreated();
+      }}>{tr('إضافة', 'Add')}</Button>
+    </>}>
+      <div className="ao-stack">
+        {action.error && <Alert tone="critical">{action.error}</Alert>}
+        <Field label={tr('المحافظة', 'Governorate')}><Select value={f.governorate_id} onChange={e => setF({ ...f, governorate_id: e.currentTarget.value })} options={[{ value: '', label: tr('اختر', 'Choose') }, ...govs.map(g => ({ value: String(g.id), label: g.name_ar }))]} /></Field>
+        <Field label={tr('الاسم بالعربية', 'Arabic name')}><Input value={f.name_ar} onInput={e => setF({ ...f, name_ar: e.currentTarget.value })} /></Field>
+        <Field label={tr('الاسم بالإنجليزية', 'English name')}><Input value={f.name_en} onInput={e => setF({ ...f, name_en: e.currentTarget.value })} /></Field>
+        <Field label={tr('النوع', 'Type')}><Select value={f.area_type} onChange={e => setF({ ...f, area_type: e.currentTarget.value })} options={[
+          { value: 'city', label: tr('مدينة', 'City') }, { value: 'markaz', label: tr('مركز', 'Markaz') }, { value: 'district', label: tr('حي', 'District') }, { value: 'village', label: tr('قرية', 'Village') }]} /></Field>
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Setup: schedules (weekdays + slots + capacity)
+// ---------------------------------------------------------------------------
+
+function ScheduleTab() {
+  const [routes, setRoutes] = useState([]);
+  const [routeId, setRouteId] = useState('');
+  const [days, setDays] = useState(null);
+  const action = useAction();
+  useEffect(() => { api('/api/admin/routes').then(r => { setRoutes(r.routes || []); if (r.routes?.[0]) pick(String(r.routes[0].id)); }).catch(e => action.setError(e.message)); }, []);
+  async function pick(id) {
+    setRouteId(id); setDays(null);
+    const d = await api(`/api/admin/routes/${id}`);
+    setDays(WEEKDAYS.map(w => {
+      const day = (d.days || []).find(x => x.weekday === w) || { weekday: w, enabled: false, slots: [] };
+      return { weekday: w, enabled: day.enabled, slots: day.slots.filter(s => s.active).map(s => ({ id: s.id, start_time: s.start_time, end_time: s.end_time, capacity_override: s.capacity_override ?? '' })) };
+    }));
+  }
+  const update = (w, fn) => setDays(days.map(d => (d.weekday === w ? fn(d) : d)));
+  return (
+    <div className="ao-stack" style={{ gap: '16px' }}>
+      <div style={{ maxWidth: '360px' }}>
+        <Select value={routeId} onChange={e => pick(e.currentTarget.value)} aria-label={tr('الخط', 'Route')} options={routes.map(r => ({ value: String(r.id), label: `${r.code} · ${r.name_ar}` }))} />
+      </div>
+      {action.error && <Alert tone="critical">{action.error}</Alert>}
+      {!days && <Card><Skeleton lines={6} /></Card>}
+      {days && days.map(day => (
+        <Card key={day.weekday}>
+          <div className="ao-stack">
+            <div className="ao-row ao-row--between">
+              <span className="ao-strong">{wdName(day.weekday)}</span>
+              <Switch checked={day.enabled} onChange={v => update(day.weekday, d => ({ ...d, enabled: v }))} label={day.enabled ? tr('يعمل', 'Running') : tr('لا يعمل', 'Off')} />
+            </div>
+            {day.enabled && (
+              <>
+                {day.slots.map((s, i) => (
+                  <div key={i} style={{ display: 'grid', gap: '8px', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 120px), 1fr))', alignItems: 'end' }}>
+                    <Field label={tr('من', 'From')}><Input type="time" value={s.start_time} onInput={e => update(day.weekday, d => ({ ...d, slots: d.slots.map((x, j) => (j === i ? { ...x, start_time: e.currentTarget.value } : x)) }))} /></Field>
+                    <Field label={tr('إلى', 'To')}><Input type="time" value={s.end_time} onInput={e => update(day.weekday, d => ({ ...d, slots: d.slots.map((x, j) => (j === i ? { ...x, end_time: e.currentTarget.value } : x)) }))} /></Field>
+                    <Field label={tr('السعة (فارغ = الافتراضي)', 'Capacity (blank = default)')}><Input type="number" min="1" value={s.capacity_override} onInput={e => update(day.weekday, d => ({ ...d, slots: d.slots.map((x, j) => (j === i ? { ...x, capacity_override: e.currentTarget.value } : x)) }))} /></Field>
+                    <Button variant="danger-plain" onClick={() => update(day.weekday, d => ({ ...d, slots: d.slots.filter((_, j) => j !== i) }))}>{tr('إزالة', 'Remove')}</Button>
+                  </div>
+                ))}
+                <div><Button variant="plain" onClick={() => update(day.weekday, d => ({ ...d, slots: [...d.slots, { start_time: '09:00', end_time: '12:00', capacity_override: '' }] }))}>{tr('+ موعد', '+ Slot')}</Button></div>
+              </>
+            )}
+          </div>
+        </Card>
+      ))}
+      {days && (
+        <div className="ao-row ao-row--end">
+          <Button variant="primary" size="lg" busy={action.busy === 's'} onClick={() => action.run('s', () => put(`/api/admin/routes/${routeId}/schedule`, {
+            days: days.map(d => ({ weekday: d.weekday, enabled: d.enabled, slots: d.enabled ? d.slots.map(s => ({ id: s.id, start_time: s.start_time, end_time: s.end_time, capacity_override: s.capacity_override === '' ? null : Number(s.capacity_override), active: true })) : d.slots.map(s => ({ id: s.id, start_time: s.start_time, end_time: s.end_time, capacity_override: s.capacity_override === '' ? null : Number(s.capacity_override), active: false })) })),
+          }))}>{tr('حفظ المواعيد', 'Save schedule')}</Button>
+        </div>
+      )}
+    </div>
   );
 }

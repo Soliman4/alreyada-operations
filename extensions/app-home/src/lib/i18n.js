@@ -23,17 +23,28 @@ export function setLang(value) {
 // tr('عربي', 'English')
 export const tr = (ar, en) => (lang.value === 'en' ? en : ar);
 
+// Isolates left-to-right values (order numbers, phones, times) inside Arabic text
+// so they keep their order: "#3001", "+20100…", "09:00–12:00".
+export const ltr = value => (value == null || value === '' ? value : `⁦${value}⁩`);
+
+// The three checkout fulfillment methods (final business model).
 export const FULFILLMENT_TYPES = [
-  { value: 'pickup', ar: 'استلام من الفرع', en: 'Branch Pickup' },
-  { value: 'bosta', ar: 'شحن بوسطة', en: 'Bosta Shipping' },
-  { value: 'gdl', ar: 'توصيل محلي مجاني (GDL)', en: 'GDL Local Delivery' },
-  { value: 'express', ar: 'توصيل سريع', en: 'Express Delivery' },
-  { value: 'vip_express', ar: 'توصيل VIP سريع', en: 'VIP Express' },
+  { value: 'pickup', ar: 'استلام من الفرع (POS)', en: 'POS — Branch Pickup', short_ar: 'استلام من الفرع', short_en: 'Branch Pickup', hint_ar: 'عباس · دمياط · الإسكندرية · المقطم', hint_en: 'Abbas · Damietta · Alexandria · Mokattam' },
+  { value: 'gdl', ar: 'توصيل محلي — بواسطة الريادة', en: 'Local Delivery — Powered by Alreyada Store', short_ar: 'توصيل محلي GDL', short_en: 'Local GDL', hint_ar: 'مجاني على خطوط التوصيل', hint_en: 'Free, on delivery routes' },
+  { value: 'express', ar: 'توصيل سريع', en: 'Express Delivery', short_ar: 'سريع', short_en: 'Express', hint_ar: 'موعد من نفس التقويم وسائق Shipday', hint_en: 'Same calendar, Shipday driver' },
 ];
+// Isolated legacy values (not selectable).
+const LEGACY_TYPES = { bosta: ['بوسطة (قديم)', 'Bosta (legacy)'], vip_express: ['VIP (قديم)', 'VIP (legacy)'] };
 
 export const typeLabel = value => {
   const t = FULFILLMENT_TYPES.find(x => x.value === value);
-  return t ? tr(t.ar, t.en) : tr('غير محدد', 'Not set');
+  if (t) return tr(t.short_ar, t.short_en);
+  if (LEGACY_TYPES[value]) return tr(...LEGACY_TYPES[value]);
+  return tr('غير محدد', 'Not set');
+};
+export const typeLongLabel = value => {
+  const t = FULFILLMENT_TYPES.find(x => x.value === value);
+  return t ? tr(t.ar, t.en) : typeLabel(value);
 };
 
 const STAGES = {
@@ -54,7 +65,7 @@ export const stageLabel = s => (STAGES[s] ? tr(...STAGES[s]) : (s || tr('جدي�
 
 const STATUSES = {
   pickup_branch_pending: ['اختيار الفرع', 'Choose branch'],
-  pickup_preparing: ['قيد التجهيز بالفرع', 'Preparing at branch'],
+  pickup_preparing: ['بانتظار تأكيد المخزون بالفرع', 'Branch to confirm stock'],
   pickup_ready: ['جاهز للاستلام', 'Ready for pickup'],
   pickup_collected: ['تم الاستلام', 'Collected'],
   bosta_address_pending: ['تأكيد العنوان', 'Confirm address'],
@@ -62,16 +73,16 @@ const STATUSES = {
   bosta_shipped: ['مع بوسطة', 'With Bosta'],
   bosta_delivered: ['تم التسليم', 'Delivered'],
   bosta_returned: ['مرتجع', 'Returned'],
-  gdl_booking_pending: ['حجز موعد التوصيل', 'Book delivery date'],
-  gdl_booked: ['تم الحجز', 'Booked'],
+  gdl_booking_pending: ['تأكيد موعد التوصيل', 'Confirm delivery date'],
+  gdl_booked: ['محجوز — مع Shipday', 'Booked — with Shipday'],
   gdl_delivered: ['تم التسليم', 'Delivered'],
   gdl_failed: ['تعذر التسليم', 'Delivery failed'],
-  express_pending: ['بانتظار فريق الشحن', 'Awaiting Shipping Team'],
-  express_scheduled: ['تم تحديد الموعد', 'Window agreed'],
+  express_pending: ['تأكيد موعد التوصيل', 'Confirm delivery date'],
+  express_scheduled: ['بانتظار مراجعة فريق الشحن', 'Awaiting Shipping Team'],
   express_packed: ['تم التغليف', 'Packed'],
-  express_ready: ['جاهز للسائق', 'Ready for driver'],
+  express_ready: ['مع السائق (Shipday)', 'With driver (Shipday)'],
   express_delivered: ['تم التسليم', 'Delivered'],
-  express_failed: ['تعذر التسليم', 'Delivery failed'],
+  express_failed: ['مرتجع / تعذر التسليم', 'Returned / failed'],
   vip_pending_approval: ['بانتظار الموافقة', 'Awaiting approval'],
   vip_approved: ['بانتظار تحديد الموعد', 'Awaiting window'],
   vip_scheduled: ['تم تحديد الموعد', 'Window agreed'],
@@ -177,9 +188,12 @@ export function toDateTimeLocal(value) {
 
 // Next action wording for list rows and My Work.
 export function nextStep(w) {
-  if (!w) return tr('فحص المخزون', 'Stock check');
+  if (!w) return tr('بانتظار تأكيد المخزن', 'Awaiting warehouse');
+  if (w.fulfillment_type === 'pickup' && w.stage !== 'completed' && w.stage !== 'cancelled') return statusLabel(w.fulfillment_status);
+  if (w.stock_status !== 'available' && !['completed', 'cancelled'].includes(w.stage)) return tr('بانتظار تأكيد المخزن', 'Awaiting warehouse');
+  if (['gdl_booking_pending', 'express_pending'].includes(w.fulfillment_status) && w.stage !== 'awaiting_callback') return tr('تأكيد موعد التوصيل', 'Confirm delivery date');
   switch (w.stage) {
-    case 'stock_check': return tr('فحص المخزون', 'Stock check');
+    case 'stock_check': return tr('بانتظار تأكيد المخزن', 'Awaiting warehouse');
     case 'ready_to_contact': return tr('التواصل مع العميل', 'Contact customer');
     case 'awaiting_callback': return w.callback_at ? `${tr('معاودة الاتصال', 'Callback')} ${formatDate(w.callback_at)}` : tr('معاودة الاتصال', 'Call back');
     case 'needs_modification': return tr('تعديل الطلب', 'Modify order');

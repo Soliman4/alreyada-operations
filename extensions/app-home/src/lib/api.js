@@ -1,5 +1,7 @@
 // Shared Worker API client. Every request carries a fresh Shopify session token.
-export const WORKER_URL = 'https://alreyada-delivery-api.alreadydeliveryeg.workers.dev';
+// The local preview harness sets globalThis.__ALREYADA_API__; production never does.
+export const WORKER_URL = (typeof globalThis !== 'undefined' && globalThis.__ALREYADA_API__) ||
+  'https://alreyada-delivery-api.alreadydeliveryeg.workers.dev';
 
 export class ApiError extends Error {
   constructor(message, status, body) {

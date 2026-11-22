@@ -1886,7 +1886,7 @@ export function createEngine(deps) {
     if (!orderIds.length) return new Map();
     const placeholders = orderIds.map(() => "?").join(",");
     const rows = await db.prepare(`
-      SELECT shopify_order_id, stage, contact_status, callback_at, fulfillment_type, fulfillment_status,
+      SELECT shopify_order_id, stage, stock_status, contact_status, callback_at, fulfillment_type, fulfillment_status, pickup_location_id,
              scheduled_date, scheduled_window, shipday_action, shipday_action_done_at, contact_attempts
       FROM sales_order_workflows WHERE shop_domain = ? AND shopify_order_id IN (${placeholders})
     `).bind(shop, ...orderIds).all();

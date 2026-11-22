@@ -1,10 +1,5 @@
 import { render } from 'preact';
-import {
-  LocationProvider,
-  ErrorBoundary,
-  Router,
-  Route,
-} from 'preact-iso';
+import { LocationProvider, ErrorBoundary, Router, Route } from 'preact-iso';
 
 import MyWorkPage from './pages/MyWorkPage.jsx';
 import OrdersPage from './pages/OrdersPage.jsx';
@@ -14,8 +9,10 @@ import EmployeePage from './pages/EmployeePage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
 import NotFoundPage from './pages/NotFoundPage.jsx';
 import { applyDirection } from './lib/i18n.js';
+import { injectStyles } from './ui/styles.js';
 
 export default async () => {
+  injectStyles();
   applyDirection();
   render(<App />, document.body);
 };
@@ -23,6 +20,7 @@ export default async () => {
 function App() {
   return (
     <LocationProvider>
+      {/* Shopify Admin sidebar navigation */}
       <s-app-nav>
         <s-link href="/">مهامي · My Work</s-link>
         <s-link href="/orders">الطلبات · Orders</s-link>
@@ -30,7 +28,6 @@ function App() {
         <s-link href="/employees">الفريق · Team</s-link>
         <s-link href="/settings">الإعدادات · Settings</s-link>
       </s-app-nav>
-
       <ErrorBoundary>
         <Router>
           <Route path="/" component={MyWorkPage} />

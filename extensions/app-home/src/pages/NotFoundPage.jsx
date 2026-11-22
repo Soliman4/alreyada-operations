@@ -1,18 +1,16 @@
-import {useLocation} from 'preact-iso';
+import { useLocation } from 'preact-iso';
+import { tr } from '../lib/i18n.js';
+import { Page, Card, Button, Empty } from '../ui/kit.jsx';
 
 export default function NotFoundPage() {
-  const {route} = useLocation();
-
+  const { route } = useLocation();
   return (
-    <s-page heading="Page not found">
-      <s-section>
-        <s-grid gap="base" justifyItems="center" paddingBlock="large-400">
-          <s-paragraph>
-            The page you're looking for doesn't exist.
-          </s-paragraph>
-          <s-button onClick={() => route('/')}>Go home</s-button>
-        </s-grid>
-      </s-section>
-    </s-page>
+    <Page title={tr('الصفحة غير موجودة', 'Page not found')}>
+      <Card>
+        <Empty title={tr('هذه الصفحة غير موجودة', 'This page does not exist')}>
+          <div style={{ marginTop: '12px' }}><Button variant="primary" onClick={() => route('/')}>{tr('العودة لمهامي', 'Back to My Work')}</Button></div>
+        </Empty>
+      </Card>
+    </Page>
   );
 }

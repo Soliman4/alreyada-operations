@@ -1,136 +1,132 @@
 import { useEffect, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso';
 import { api, loadMe, orderNumericId } from '../lib/api.js';
-import { tr, formatDate, formatDay, typeLabel, nextStep, nextTone, roleLabel } from '../lib/i18n.js';
-import { LanguageSwitch, Notice, Loading, Row } from '../components/common.jsx';
+import { tr, ltr, formatDate, formatDay, typeLabel, nextStep, nextTone, roleLabel } from '../lib/i18n.js';
+import { Page, Card, Button, Badge, Alert, Metric, Empty, Skeleton, Icon } from '../ui/kit.jsx';
 
-const SECTIONS = {
-  sales_callbacks: ['معاودة الاتصال', 'Callbacks', 'عملاء طلبوا معاودة الاتصال أو لم يردوا.', 'Customers to call back or who did not answer.'],
-  sales_active: ['طلباتي النشطة', 'My active orders', 'فحص المخزون، التواصل، أو اختيار طريقة التسليم.', 'Stock check, contact, or choosing fulfillment.'],
-  sales_booking: ['استكمال التسليم', 'Finish fulfillment setup', 'حجز موعد GDL، اختيار الفرع، أو تأكيد عنوان بوسطة.', 'Book GDL, choose the branch, or confirm the Bosta address.'],
-  shipping_vip: ['VIP سريع', 'VIP Express', 'أولوية قصوى.', 'Highest priority.'],
-  shipping_express: ['توصيل سريع', 'Express', 'تحديد الموعد، التغليف، والتسليم للسائق.', 'Agree window, pack, hand to driver.'],
-  shipping_shipday: ['إجراءات Shipday', 'Shipday actions', 'طلبات يجب إضافتها أو حذفها في Shipday يدوياً.', 'Orders to add or remove in Shipday by hand.'],
-  shipping_gdl_today: ['GDL اليوم وغداً', 'GDL today and tomorrow', 'توصيلات محجوزة على الخطوط.', 'Booked route deliveries.'],
-  warehouse_pack: ['للتغليف', 'To pack', 'بوسطة، سريع، وVIP جاهزة للتجهيز.', 'Bosta, Express and VIP ready to pack.'],
-  branch_prepare: ['للتجهيز في الفرع', 'To prepare at the branch', '', ''],
-  branch_ready: ['جاهز للاستلام', 'Ready for pickup', 'امسح الطلب عند حضور العميل.', 'Scan the order when the customer arrives.'],
-  supervisor_overdue: ['معاودة اتصال متأخرة', 'Overdue callbacks', '', ''],
-  supervisor_type: ['بانتظار اختيار طريقة التسليم', 'Waiting for a fulfillment choice', '', ''],
-  supervisor_failed: ['تعذر التسليم أو مرتجع', 'Failed or returned', '', ''],
+// Queue definitions: title, explanation, and which Orders view shows all of it.
+const QUEUES = {
+  warehouse_stock: ['بانتظار تأكيد المخزن', 'Awaiting warehouse confirmation', 'طلبات GDL والسريع الجديدة: أكّد توفر المنتجات.', 'New Local GDL and Express orders: confirm availability.', 'stock'],
+  sales_date: ['تأكيد موعد التوصيل', 'Confirm delivery date', 'اتصل بالعميل واحجز موعده من التقويم.', 'Call the customer and book their slot on the calendar.', 'date'],
+  sales_callbacks: ['معاودة الاتصال', 'Callbacks', 'عملاء طلبوا معاودة الاتصال أو لم يردوا.', 'Customers to call back.', 'callbacks'],
+  sales_unclaimed: ['جاهزة للاستلام من المبيعات', 'Ready to claim', 'المخزن أكد المخزون ولا يوجد موظف مسؤول بعد.', 'Stock confirmed, no owner yet.', 'date'],
+  sales_branch: ['اختيار فرع الاستلام', 'Choose pickup branch', '', '', 'pickup'],
+  branch_confirm: ['تأكيد المخزون بالفرع', 'Confirm stock at branch', 'افحص المخزون واحجزه للطلب وأبلغ العميل.', 'Check, reserve and notify the customer.', 'pickup'],
+  branch_ready: ['جاهز للاستلام', 'Ready for pickup', 'امسح الطلب عند حضور العميل.', 'Scan the order when the customer arrives.', 'pickup'],
+  shipping_express_review: ['سريع: مراجعة وتعيين سائق', 'Express: review and assign', 'عيّن السائق في Shipday ثم أكّد هنا.', 'Assign the driver in Shipday, then confirm here.', 'express'],
+  shipping_shipday: ['إجراءات Shipday', 'Shipday actions', 'طلبات تحتاج إضافة أو حذفاً يدوياً في Shipday.', 'Orders to add or remove in Shipday by hand.', 'shipday'],
+  shipping_out: ['توصيل اليوم وغداً', 'Out today and tomorrow', '', '', 'dispatch'],
+  delayed: ['متأخرة', 'Delayed', 'مر تاريخ التوصيل المحجوز بدون تسجيل نتيجة.', 'The booked date passed without an outcome.', 'dispatch'],
+  supervisor_overdue: ['معاودة اتصال متأخرة', 'Overdue callbacks', '', '', 'callbacks'],
+  supervisor_failed: ['تعذر التسليم أو مرتجع', 'Failed or returned', '', '', 'dispatch'],
 };
+
+const METRICS = [
+  ['warehouse_stock', 'بانتظار المخزن', 'Awaiting warehouse'],
+  ['sales_date', 'تأكيد الموعد', 'Confirm date'],
+  ['sales_callbacks', 'معاودة اتصال', 'Callbacks'],
+  ['branch_ready', 'جاهز للاستلام', 'Ready for pickup'],
+  ['shipping_express_review', 'بانتظار التوزيع', 'Awaiting dispatch'],
+  ['shipping_out', 'توصيل اليوم وغداً', 'Out today/tomorrow'],
+  ['delayed', 'متأخرة', 'Delayed', 'alert'],
+];
 
 export default function MyWorkPage() {
   const location = useLocation();
   const [me, setMe] = useState(null);
   const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
   async function load() {
     try {
-      setLoading(true); setError('');
+      setError('');
       const profile = await loadMe();
       setMe(profile);
-      if (profile.employee?.status === 'active' && (profile.permissions || []).includes('orders.view')) {
-        setData(await api('/api/my-work'));
-      }
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
+      if (profile.employee?.status === 'active' && (profile.permissions || []).includes('orders.view')) setData(await api('/api/my-work'));
+      else setData({ sections: [], counts: {} });
+    } catch (err) { setError(err.message); }
   }
   useEffect(() => { load(); }, []);
 
-  const open = id => location.route(`/orders/${orderNumericId(id)}`);
-  const perms = me?.permissions || [];
   const emp = me?.employee;
+  const perms = me?.permissions || [];
+  const open = id => location.route(`/orders/${orderNumericId(id)}`);
+  const counts = data?.counts || {};
+  const metrics = METRICS.filter(([key]) => key in counts);
+  const queues = (data?.sections || []).filter(s => s.items && s.items.length);
 
   return (
-    <s-page heading={tr('مهامي', 'My Work')}>
-      <LanguageSwitch slot="secondary-actions" />
-      <s-button slot="primary-action" variant="primary" onClick={load} disabled={loading}>{tr('تحديث', 'Refresh')}</s-button>
+    <Page
+      title={emp && (emp.display_name || emp.email) ? tr(`مرحباً، ${emp.display_name || emp.email}`, `Hello, ${emp.display_name || emp.email}`) : tr('مهامي', 'My Work')}
+      subtitle={emp ? `${roleLabel(emp.role_code)} · ${formatDay(new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date()))}` : ''}
+      actions={perms.includes('orders.claim') ? <Button variant="primary" onClick={() => location.route('/orders')}>{tr('الطلبات', 'Orders')}</Button> : null}>
+      {error && <Alert tone="critical">{error}</Alert>}
+      {!data && !error && <div className="ao-metrics">{[1, 2, 3, 4].map(i => <div key={i} className="ao-card" style={{ padding: '16px' }}><Skeleton lines={2} /></div>)}</div>}
 
-      {loading && <Loading />}
-      <Notice error={error} />
+      {emp && emp.status !== 'active' && <Alert tone="warning" title={tr('الحساب بانتظار التفعيل', 'Account pending activation')}>{tr('اطلب من المدير تفعيل حسابك وتحديد دورك.', 'Ask an admin to activate your account and set your role.')}</Alert>}
+      {emp && emp.status === 'active' && !perms.includes('orders.view') && <Alert tone="info">{tr('دورك لا يستخدم هذا التطبيق. السائقون يعملون في Shipday.', 'Your role does not use this app. Drivers work in Shipday.')}</Alert>}
 
-      {emp && (
-        <s-section>
-          <Row>
-            <s-stack gap="small-200">
-              <s-heading>{emp.display_name || emp.email || tr('موظف', 'Employee')}</s-heading>
-              <s-text color="subdued">{roleLabel(emp.role_code)}{emp.status !== 'active' ? ` · ${tr('الحساب بانتظار التفعيل', 'Account pending activation')}` : ''}</s-text>
-            </s-stack>
-            {perms.includes('orders.claim') && <s-button variant="secondary" onClick={() => location.route('/orders')}>{tr('استلام طلبات جديدة', 'Claim new orders')}</s-button>}
-          </Row>
-        </s-section>
+      {metrics.length > 0 && (
+        <div className="ao-metrics">
+          {metrics.map(([key, ar, en, tone]) => (
+            <Metric key={key} value={counts[key]} label={tr(ar, en)} tone={tone}
+              onClick={() => { const el = document.getElementById(`q-${key}`); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); else location.route(`/orders?view=${QUEUES[key][4]}`); }} />
+          ))}
+        </div>
       )}
 
-      {emp && emp.status !== 'active' && (
-        <s-banner tone="warning">{tr('حسابك غير مفعّل بعد. اطلب من المدير تفعيله وتحديد دورك.', 'Your account is not active yet. Ask an admin to activate it and set your role.')}</s-banner>
-      )}
-      {emp && emp.status === 'active' && !perms.includes('orders.view') && (
-        <s-banner tone="info">{tr('دورك لا يحتاج هذا التطبيق. السائقون يعملون من خلال Shipday.', 'Your role does not use this app. Drivers work in Shipday.')}</s-banner>
+      {data && queues.length === 0 && perms.includes('orders.view') && (
+        <Card><Empty icon="check" title={tr('لا توجد مهام الآن', 'Nothing waiting for you')}>{tr('ستظهر الطلبات هنا عندما تحتاج إجراءً منك.', 'Orders appear here when they need you.')}</Empty></Card>
       )}
 
-      {data && data.sections.filter(s => s.items).length === 0 && (
-        <s-banner tone="success">{tr('لا توجد مهام الآن.', 'Nothing waiting for you right now.')}</s-banner>
-      )}
-
-      {data && data.sections.filter(s => s.items && s.items.length).map(section => {
-        const [ar, en, dar, den] = SECTIONS[section.key] || [section.key, section.key, '', ''];
+      {queues.map(section => {
+        const [ar, en, dar, den, view] = QUEUES[section.key] || [section.key, section.key, '', '', 'all'];
+        const shown = section.items.slice(0, 8);
         return (
-          <s-section key={section.key} heading={`${tr(ar, en)} (${section.items.length})`}>
-            {(dar || den) && <s-text color="subdued">{tr(dar, den)}</s-text>}
-            <div style={{ display: 'grid', gap: '6px', marginTop: '8px' }}>
-              {section.items.map(item => (
-                <button key={item.shopify_order_id} type="button" onClick={() => open(item.shopify_order_id)}
-                  style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', justifyContent: 'space-between', textAlign: 'start', font: 'inherit', padding: '10px 12px', border: '1px solid #e1e3e5', borderRadius: '10px', background: '#fff', cursor: 'pointer' }}>
-                  <span style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                    <strong>{item.order_name || `#${orderNumericId(item.shopify_order_id)}`}</strong>
-                    {item.fulfillment_type && <s-badge tone="info">{typeLabel(item.fulfillment_type)}</s-badge>}
-                    <s-badge tone={nextTone(item)}>{nextStep(item)}</s-badge>
-                    {item.scheduled_date && <span style={{ fontSize: '12px', color: '#6d7175' }}>{formatDay(item.scheduled_date)} · {item.scheduled_window}</span>}
-                    {item.shipday_action && !item.shipday_action_done_at && <s-badge tone="warning">{item.shipday_action === 'add' ? tr('أضف في Shipday', 'Add in Shipday') : tr('احذف من Shipday', 'Remove from Shipday')}</s-badge>}
-                  </span>
-                  <span style={{ fontSize: '12px', color: '#6d7175' }}>{item.owner_name || tr('غير مستلم', 'Unclaimed')} · {formatDate(item.updated_at)}</span>
-                </button>
-              ))}
-            </div>
-          </s-section>
+          <section key={section.key} id={`q-${section.key}`} className="ao-section">
+            <h2>{tr(ar, en)} <Badge plain tone={section.key === 'delayed' || section.key === 'supervisor_overdue' ? 'critical' : 'neutral'}>{section.items.length}</Badge></h2>
+            {(dar || den) && <p className="ao-small ao-muted" style={{ margin: '-6px 0 10px' }}>{tr(dar, den)}</p>}
+            <Card flush>
+              <div className="ao-list">
+                {shown.map(item => (
+                  <button key={item.shopify_order_id} type="button" className="ao-item" onClick={() => open(item.shopify_order_id)}>
+                    <span className="ao-item__main">
+                      <span className="ao-item__title">
+                        {ltr(item.order_name || `#${orderNumericId(item.shopify_order_id)}`)}
+                        {item.fulfillment_type && <Badge tone="info" plain>{typeLabel(item.fulfillment_type)}</Badge>}
+                        {!item.fulfillment_type && item.suggested_type && <Badge plain>{typeLabel(item.suggested_type)}</Badge>}
+                      </span>
+                      <span className="ao-item__meta">
+                        {section.key === 'warehouse_stock' ? `${tr('طلب جديد', 'New order')} · ${formatDate(item.updated_at)}` : nextStep(item)}
+                        {item.delivery_date ? ` · ${formatDay(item.delivery_date)} ${ltr(item.slot_start || '')}${item.route_code ? ` · ${item.route_code}` : ''}` : ''}
+                        {item.branch_name ? ` · ${item.branch_name}` : ''}
+                        {item.callback_at && section.key.includes('callback') ? ` · ${formatDate(item.callback_at)}` : ''}
+                        {item.owner_name ? ` · ${item.owner_name}` : ''}
+                      </span>
+                    </span>
+                    <Icon name="chevron" className="ao-chev" />
+                  </button>
+                ))}
+              </div>
+            </Card>
+            {section.items.length > shown.length && (
+              <div style={{ marginTop: '8px' }}><Button variant="plain" onClick={() => location.route(`/orders?view=${view}`)}>{tr('عرض الكل', 'View all')} ({section.items.length})</Button></div>
+            )}
+          </section>
         );
       })}
 
-      {data?.sections.find(s => s.key === 'supervisor_workload') && (
-        <s-section heading={tr('حمل العمل لفريق المبيعات', 'Sales workload')}>
-          <s-table>
-            <s-table-header-row>
-              <s-table-header listSlot="primary">{tr('الموظف', 'Employee')}</s-table-header>
-              <s-table-header>{tr('طلبات مفتوحة', 'Open orders')}</s-table-header>
-            </s-table-header-row>
-            <s-table-body>
-              {data.sections.find(s => s.key === 'supervisor_workload').rows.map(r => (
-                <s-table-row key={r.id}><s-table-cell>{r.display_name}</s-table-cell><s-table-cell>{r.open_orders}</s-table-cell></s-table-row>
-              ))}
-            </s-table-body>
-          </s-table>
-        </s-section>
+      {data?.sections?.find(s => s.key === 'supervisor_workload') && (
+        <section className="ao-section">
+          <h2>{tr('حِمل فريق المبيعات', 'Sales workload')}</h2>
+          <Card flush>
+            <table className="ao-table">
+              <thead><tr><th>{tr('الموظف', 'Employee')}</th><th>{tr('طلبات مفتوحة', 'Open orders')}</th></tr></thead>
+              <tbody>{data.sections.find(s => s.key === 'supervisor_workload').rows.map(r => <tr key={r.id} style={{ cursor: 'default' }}><td>{r.display_name}</td><td className="ao-strong">{r.open_orders}</td></tr>)}</tbody>
+            </table>
+          </Card>
+        </section>
       )}
-
-      {data?.sections.find(s => s.key === 'sync_health') && (() => {
-        const rows = data.sections.find(s => s.key === 'sync_health').rows;
-        const problems = rows.filter(r => ['failed', 'blocked', 'conflict'].includes(r.status)).reduce((n, r) => n + Number(r.total), 0);
-        const preview = rows.filter(r => r.status === 'preview').reduce((n, r) => n + Number(r.total), 0);
-        return (
-          <s-section heading={tr('مزامنة Shopify', 'Shopify sync')}>
-            <Row>
-              <s-text>{problems ? tr(`${problems} مشكلة مزامنة`, `${problems} sync problem(s)`) : tr('لا توجد مشاكل مزامنة', 'No sync problems')}{preview ? ` · ${tr(`${preview} في وضع المعاينة`, `${preview} in preview mode`)}` : ''}</s-text>
-              <s-button variant="secondary" onClick={() => location.route('/settings')}>{tr('صحة المزامنة', 'Sync health')}</s-button>
-            </Row>
-          </s-section>
-        );
-      })()}
-    </s-page>
+    </Page>
   );
 }
