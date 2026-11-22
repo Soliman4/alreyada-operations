@@ -1,5 +1,8 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { CalendarTab, BookingsTab } from '../components/DeliveryCalendar.jsx';
+import { LanguageSwitch } from '../components/common.jsx';
+import { tr } from '../lib/i18n.js';
 
 const API_BASE =
   'https://alreyada-delivery-api.alreadydeliveryeg.workers.dev';
@@ -666,13 +669,13 @@ if (!token) {
 // Local Delivery admin workspace
 // -----------------------------------------------------------------------------
 
+// Drivers and dispatch stay in Shipday; there is intentionally no dispatch tab.
 const LOCAL_DELIVERY_TABS = [
-  { id: 'routes', label: 'Routes', description: 'Create routes and assign service areas' },
-  { id: 'areas', label: 'Areas', description: 'Manage cities, markaz, districts and villages' },
-  { id: 'route-schedule', label: 'Route Schedule', description: 'Configure delivery days and time slots per route' },
-  { id: 'bookings', label: 'Bookings', description: 'Confirm and manage delivery bookings' },
-  { id: 'calls', label: 'Customer calls', description: 'Track customer contact and call outcomes' },
-  { id: 'dispatch', label: 'Dispatch', description: 'Assign deliveries to drivers' },
+  { id: 'calendar', ar: 'التقويم', en: 'Calendar' },
+  { id: 'bookings', ar: 'الحجوزات', en: 'Bookings' },
+  { id: 'routes', ar: 'الخطوط', en: 'Routes' },
+  { id: 'areas', ar: 'المناطق', en: 'Areas' },
+  { id: 'route-schedule', ar: 'مواعيد الخطوط', en: 'Route schedule' },
 ];
 
 async function getAdminToken() {
@@ -1355,65 +1358,36 @@ function LocalDeliveryRouteScheduleTab() {
   );
 }
 
-function LocalDeliveryComingSoon({ title, description }) {
-  return (
-    <s-section heading={title}>
-      <s-banner tone="info">
-        {description}
-        {' '}This section will be connected after its API and workflow are implemented.
-      </s-banner>
-    </s-section>
-  );
-}
-
 export default function DeliveryPage() {
-  const [activeTab, setActiveTab] = useState('routes');
+  const [activeTab, setActiveTab] = useState('calendar');
 
   return (
-    <s-page heading="Local Delivery">
+    <s-page heading={tr('التوصيل', 'Delivery')}>
+      <LanguageSwitch slot="secondary-actions" />
       <s-section>
         <s-stack direction="block" gap="base">
-          <s-heading>Local Delivery Management</s-heading>
           <s-text color="subdued">
-            Manage routes, service areas, schedules, bookings, customer calls and driver dispatch from one workspace.
+            {tr('سعة الخطوط والحجوزات وإعداد الخطوط والمناطق والمواعيد. السائقون والتوزيع في Shipday.', 'Route capacity, bookings, and setup of routes, areas and schedules. Drivers and dispatch stay in Shipday.')}
           </s-text>
-          <s-box border="base" borderRadius="base" padding="small">
-            <s-stack direction="inline" gap="small">
-              {LOCAL_DELIVERY_TABS.map(tab => (
-                <s-button
-                  key={tab.id}
-                  variant={activeTab === tab.id ? 'primary' : 'tertiary'}
-                  onClick={() => setActiveTab(tab.id)}
-                >
-                  {tab.label}
-                </s-button>
-              ))}
-            </s-stack>
-          </s-box>
+          <div style={{ display: 'flex', gap: '6px', overflowX: 'auto' }}>
+            {LOCAL_DELIVERY_TABS.map(tab => (
+              <s-button
+                key={tab.id}
+                variant={activeTab === tab.id ? 'primary' : 'tertiary'}
+                onClick={() => setActiveTab(tab.id)}
+              >
+                {tr(tab.ar, tab.en)}
+              </s-button>
+            ))}
+          </div>
         </s-stack>
       </s-section>
 
+      {activeTab === 'calendar' && <CalendarTab />}
+      {activeTab === 'bookings' && <BookingsTab />}
       {activeTab === 'routes' && <LocalDeliveryRoutesTab />}
       {activeTab === 'areas' && <LocalDeliveryAreasTab />}
       {activeTab === 'route-schedule' && <LocalDeliveryRouteScheduleTab />}
-      {activeTab === 'bookings' && (
-        <LocalDeliveryComingSoon
-          title="Delivery bookings"
-          description="Booking list, confirmation, rescheduling, cancellation and booking history are next."
-        />
-      )}
-      {activeTab === 'calls' && (
-        <LocalDeliveryComingSoon
-          title="Customer calls"
-          description="Call outcomes, customer agreement, notes and follow-up history are next."
-        />
-      )}
-      {activeTab === 'dispatch' && (
-        <LocalDeliveryComingSoon
-          title="Driver dispatch"
-          description="Assign confirmed bookings to existing employees as drivers and track delivery status."
-        />
-      )}
     </s-page>
   );
 }

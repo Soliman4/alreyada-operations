@@ -1,0 +1,209 @@
+import { signal } from '@preact/signals';
+
+// Arabic first; English available from the language switch on every page.
+function initialLang() {
+  try { return localStorage.getItem('alreyada.lang') === 'en' ? 'en' : 'ar'; } catch { return 'ar'; }
+}
+
+export const lang = signal(initialLang());
+
+export function applyDirection() {
+  try {
+    document.documentElement.lang = lang.value;
+    document.documentElement.dir = lang.value === 'ar' ? 'rtl' : 'ltr';
+  } catch { /* ignore */ }
+}
+
+export function setLang(value) {
+  lang.value = value === 'en' ? 'en' : 'ar';
+  try { localStorage.setItem('alreyada.lang', lang.value); } catch { /* ignore */ }
+  applyDirection();
+}
+
+// tr('عربي', 'English')
+export const tr = (ar, en) => (lang.value === 'en' ? en : ar);
+
+export const FULFILLMENT_TYPES = [
+  { value: 'pickup', ar: 'استلام من الفرع', en: 'Branch Pickup' },
+  { value: 'bosta', ar: 'شحن بوسطة', en: 'Bosta Shipping' },
+  { value: 'gdl', ar: 'توصيل محلي مجاني (GDL)', en: 'GDL Local Delivery' },
+  { value: 'express', ar: 'توصيل سريع', en: 'Express Delivery' },
+  { value: 'vip_express', ar: 'توصيل VIP سريع', en: 'VIP Express' },
+];
+
+export const typeLabel = value => {
+  const t = FULFILLMENT_TYPES.find(x => x.value === value);
+  return t ? tr(t.ar, t.en) : tr('غير محدد', 'Not set');
+};
+
+const STAGES = {
+  stock_check: ['فحص المخزون', 'Stock check'],
+  ready_to_contact: ['جاهز للتواصل', 'Ready to contact'],
+  customer_contacted: ['تم التواصل', 'Customer contacted'],
+  awaiting_callback: ['بانتظار معاودة الاتصال', 'Awaiting callback'],
+  needs_modification: ['يحتاج تعديل', 'Needs modification'],
+  awaiting_shipping_method: ['اختيار طريقة التسليم', 'Choose fulfillment'],
+  awaiting_customer_date: ['بانتظار موعد العميل', 'Awaiting customer date'],
+  delivery_scheduled: ['تم الجدولة', 'Delivery scheduled'],
+  standard_shipping: ['شحن عادي', 'Standard shipping'],
+  in_fulfillment: ['قيد التنفيذ', 'In fulfillment'],
+  completed: ['مكتمل', 'Completed'],
+  cancelled: ['ملغي', 'Cancelled'],
+};
+export const stageLabel = s => (STAGES[s] ? tr(...STAGES[s]) : (s || tr('جديد', 'New')));
+
+const STATUSES = {
+  pickup_branch_pending: ['اختيار الفرع', 'Choose branch'],
+  pickup_preparing: ['قيد التجهيز بالفرع', 'Preparing at branch'],
+  pickup_ready: ['جاهز للاستلام', 'Ready for pickup'],
+  pickup_collected: ['تم الاستلام', 'Collected'],
+  bosta_address_pending: ['تأكيد العنوان', 'Confirm address'],
+  bosta_ready_to_ship: ['جاهز للشحن مع بوسطة', 'Ready to ship (Bosta)'],
+  bosta_shipped: ['مع بوسطة', 'With Bosta'],
+  bosta_delivered: ['تم التسليم', 'Delivered'],
+  bosta_returned: ['مرتجع', 'Returned'],
+  gdl_booking_pending: ['حجز موعد التوصيل', 'Book delivery date'],
+  gdl_booked: ['تم الحجز', 'Booked'],
+  gdl_delivered: ['تم التسليم', 'Delivered'],
+  gdl_failed: ['تعذر التسليم', 'Delivery failed'],
+  express_pending: ['بانتظار فريق الشحن', 'Awaiting Shipping Team'],
+  express_scheduled: ['تم تحديد الموعد', 'Window agreed'],
+  express_packed: ['تم التغليف', 'Packed'],
+  express_ready: ['جاهز للسائق', 'Ready for driver'],
+  express_delivered: ['تم التسليم', 'Delivered'],
+  express_failed: ['تعذر التسليم', 'Delivery failed'],
+  vip_pending_approval: ['بانتظار الموافقة', 'Awaiting approval'],
+  vip_approved: ['بانتظار تحديد الموعد', 'Awaiting window'],
+  vip_scheduled: ['تم تحديد الموعد', 'Window agreed'],
+  vip_packed: ['تم التغليف', 'Packed'],
+  vip_ready: ['جاهز للسائق', 'Ready for driver'],
+  vip_delivered: ['تم التسليم', 'Delivered'],
+  vip_failed: ['تعذر التسليم', 'Delivery failed'],
+};
+export const statusLabel = s => (STATUSES[s] ? tr(...STATUSES[s]) : (s || '—'));
+
+export function statusTone(s) {
+  if (!s) return 'neutral';
+  if (/delivered|collected|completed/.test(s)) return 'success';
+  if (/failed|returned|cancelled/.test(s)) return 'critical';
+  if (/ready|booked|shipped|scheduled|packed/.test(s)) return 'info';
+  return 'warning';
+}
+
+export const CONTACT_OUTCOMES = [
+  { value: 'customer_confirmed', ar: 'تم التأكيد', en: 'Confirmed', tone: 'success' },
+  { value: 'no_answer', ar: 'لم يرد', en: 'No answer', tone: 'warning' },
+  { value: 'callback', ar: 'معاودة الاتصال لاحقاً', en: 'Call back later', tone: 'warning' },
+  { value: 'needs_modification', ar: 'يحتاج تعديل', en: 'Needs modification', tone: 'warning' },
+  { value: 'customer_cancelled', ar: 'ألغى العميل', en: 'Cancelled', tone: 'critical' },
+];
+export const outcomeLabel = v => {
+  const o = CONTACT_OUTCOMES.find(x => x.value === v);
+  return o ? tr(o.ar, o.en) : (v || '—');
+};
+export const outcomeTone = v => CONTACT_OUTCOMES.find(x => x.value === v)?.tone || 'neutral';
+
+export const ROLES = [
+  { value: 'admin', ar: 'مدير النظام', en: 'Admin' },
+  { value: 'supervisor', ar: 'مشرف', en: 'Supervisor' },
+  { value: 'sales', ar: 'المبيعات', en: 'Sales' },
+  { value: 'warehouse', ar: 'المخزن', en: 'Warehouse' },
+  { value: 'branch_staff', ar: 'موظف فرع', en: 'Branch Staff' },
+  { value: 'delivery_manager', ar: 'فريق الشحن', en: 'Shipping Team' },
+  { value: 'driver', ar: 'سائق (Shipday)', en: 'Driver (Shipday)' },
+];
+export const roleLabel = v => {
+  const r = ROLES.find(x => x.value === v);
+  return r ? tr(r.ar, r.en) : tr('بدون دور', 'No role');
+};
+
+const PAYMENTS = {
+  PAID: ['مدفوع', 'Paid'], PENDING: ['بانتظار الدفع', 'Payment pending'], AUTHORIZED: ['مصرح', 'Authorized'],
+  PARTIALLY_PAID: ['مدفوع جزئياً', 'Partially paid'], PARTIALLY_REFUNDED: ['مسترد جزئياً', 'Partially refunded'],
+  REFUNDED: ['مسترد', 'Refunded'], VOIDED: ['ملغي', 'Voided'], EXPIRED: ['منتهي', 'Expired'],
+};
+export const paymentLabel = s => (PAYMENTS[s] ? tr(...PAYMENTS[s]) : (s || '—'));
+export const paymentTone = s => (s === 'PAID' ? 'success' : ['REFUNDED', 'VOIDED', 'EXPIRED'].includes(s) ? 'critical' : 'warning');
+
+const FULFILLMENTS = {
+  FULFILLED: ['تم التنفيذ', 'Fulfilled'], UNFULFILLED: ['غير منفذ', 'Unfulfilled'],
+  PARTIALLY_FULFILLED: ['منفذ جزئياً', 'Partially fulfilled'], IN_PROGRESS: ['قيد التنفيذ', 'In progress'],
+  ON_HOLD: ['معلق', 'On hold'], SCHEDULED: ['مجدول', 'Scheduled'],
+};
+export const shopifyFulfillmentLabel = s => (FULFILLMENTS[s] ? tr(...FULFILLMENTS[s]) : (s || '—'));
+
+// D1 CURRENT_TIMESTAMP values are UTC without a zone marker.
+export function parseDate(value) {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) {
+    return new Date(`${value.replace(' ', 'T')}Z`);
+  }
+  return new Date(value);
+}
+
+export function formatDate(value, withTime = true) {
+  if (!value) return '—';
+  const date = parseDate(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString(lang.value === 'ar' ? 'ar-EG' : 'en-GB', {
+    day: '2-digit', month: 'short', year: 'numeric',
+    ...(withTime ? { hour: '2-digit', minute: '2-digit' } : {}),
+  });
+}
+
+export function formatDay(isoDate) {
+  if (!isoDate) return '—';
+  const date = new Date(`${isoDate}T00:00:00Z`);
+  return date.toLocaleDateString(lang.value === 'ar' ? 'ar-EG' : 'en-GB', { weekday: 'short', day: '2-digit', month: 'short', timeZone: 'UTC' });
+}
+
+export function formatMoney(price) {
+  if (!price) return '—';
+  try {
+    return new Intl.NumberFormat(lang.value === 'ar' ? 'ar-EG' : 'en-US', {
+      style: 'currency', currency: price.currencyCode || 'EGP', maximumFractionDigits: 2,
+    }).format(Number(price.amount || 0));
+  } catch {
+    return `${price.amount || 0} ${price.currencyCode || 'EGP'}`;
+  }
+}
+
+export function toDateTimeLocal(value) {
+  if (!value) return '';
+  const date = parseDate(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+// Next action wording for list rows and My Work.
+export function nextStep(w) {
+  if (!w) return tr('فحص المخزون', 'Stock check');
+  switch (w.stage) {
+    case 'stock_check': return tr('فحص المخزون', 'Stock check');
+    case 'ready_to_contact': return tr('التواصل مع العميل', 'Contact customer');
+    case 'awaiting_callback': return w.callback_at ? `${tr('معاودة الاتصال', 'Callback')} ${formatDate(w.callback_at)}` : tr('معاودة الاتصال', 'Call back');
+    case 'needs_modification': return tr('تعديل الطلب', 'Modify order');
+    case 'awaiting_shipping_method': return tr('اختيار طريقة التسليم', 'Choose fulfillment');
+    case 'in_fulfillment': return statusLabel(w.fulfillment_status);
+    case 'completed': return tr('مكتمل', 'Completed');
+    case 'cancelled': return tr('ملغي', 'Cancelled');
+    default: return stageLabel(w.stage);
+  }
+}
+
+export function nextTone(w) {
+  if (!w) return 'neutral';
+  if (w.stage === 'awaiting_callback' && w.callback_at && parseDate(w.callback_at) < new Date()) return 'critical';
+  if (w.stage === 'cancelled') return 'critical';
+  if (w.stage === 'completed') return 'success';
+  if (w.stage === 'in_fulfillment') return statusTone(w.fulfillment_status);
+  return 'warning';
+}
+
+export function syncSummary(syncRows) {
+  if (!syncRows || !syncRows.length) return { tone: 'neutral', label: '—' };
+  if (syncRows.some(s => ['failed', 'blocked', 'conflict'].includes(s.status))) return { tone: 'critical', label: tr('مشكلة مزامنة', 'Sync problem') };
+  if (syncRows.some(s => s.status === 'preview')) return { tone: 'warning', label: tr('معاينة', 'Preview') };
+  if (syncRows.some(s => s.status === 'pending')) return { tone: 'warning', label: tr('قيد المزامنة', 'Pending') };
+  return { tone: 'success', label: tr('متزامن', 'In sync') };
+}

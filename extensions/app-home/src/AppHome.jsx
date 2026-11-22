@@ -1,4 +1,3 @@
-
 import { render } from 'preact';
 import {
   LocationProvider,
@@ -7,13 +6,17 @@ import {
   Route,
 } from 'preact-iso';
 
-import HomePage from './pages/HomePage.jsx';
-import SettingsPage from './pages/SettingsPage.jsx';
+import MyWorkPage from './pages/MyWorkPage.jsx';
+import OrdersPage from './pages/OrdersPage.jsx';
+import OrderWorkspace from './pages/OrderWorkspace.jsx';
 import DeliveryPage from './pages/DeliveryPage.jsx';
 import EmployeePage from './pages/EmployeePage.jsx';
+import SettingsPage from './pages/SettingsPage.jsx';
 import NotFoundPage from './pages/NotFoundPage.jsx';
+import { applyDirection } from './lib/i18n.js';
 
 export default async () => {
+  applyDirection();
   render(<App />, document.body);
 };
 
@@ -21,18 +24,21 @@ function App() {
   return (
     <LocationProvider>
       <s-app-nav>
-        <s-link href="/">Orders</s-link>
-        <s-link href="/delivery">Delivery Management</s-link>
-        <s-link href="/employees">Employees</s-link>
-        <s-link href="/settings">Settings</s-link>
+        <s-link href="/">مهامي · My Work</s-link>
+        <s-link href="/orders">الطلبات · Orders</s-link>
+        <s-link href="/delivery">التوصيل · Delivery</s-link>
+        <s-link href="/employees">الفريق · Team</s-link>
+        <s-link href="/settings">الإعدادات · Settings</s-link>
       </s-app-nav>
 
       <ErrorBoundary>
         <Router>
-          <Route path="/" component={HomePage} />
-          <Route path="/settings" component={SettingsPage} />
+          <Route path="/" component={MyWorkPage} />
+          <Route path="/orders" component={OrdersPage} />
+          <Route path="/orders/:id" component={OrderWorkspace} />
           <Route path="/delivery" component={DeliveryPage} />
           <Route path="/employees" component={EmployeePage} />
+          <Route path="/settings" component={SettingsPage} />
           <Route default component={NotFoundPage} />
         </Router>
       </ErrorBoundary>

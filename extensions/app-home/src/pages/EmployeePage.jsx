@@ -1,483 +1,158 @@
-
 import { useEffect, useState } from 'preact/hooks';
+import { api, post, loadMe, readValue } from '../lib/api.js';
+import { tr, ROLES, roleLabel, formatDate } from '../lib/i18n.js';
+import { LanguageSwitch, Notice, Loading, Row } from '../components/common.jsx';
 
-const WORKER_URL =
-  'https://alreyada-delivery-api.alreadydeliveryeg.workers.dev';
-
-const ROLE_OPTIONS = [
-  { value: 'admin', label: 'Admin' },
-  { value: 'supervisor', label: 'Supervisor' },
-  { value: 'sales', label: 'Sales' },
-  { value: 'warehouse', label: 'Warehouse' },
-  { value: 'branch_staff', label: 'Branch Staff' },
-  { value: 'delivery_manager', label: 'Delivery Manager' },
-  { value: 'driver', label: 'Driver' },
-];
-
-function roleLabel(role) {
-  return ROLE_OPTIONS.find(item => item.value === role)?.label || role || 'Not assigned';
-}
-
-function statusTone(status) {
-  switch (status) {
-    case 'active':
-      return 'success';
-    case 'pending':
-      return 'warning';
-    case 'suspended':
-      return 'critical';
-    default:
-      return 'neutral';
-  }
-}
-
-function readableStatus(status) {
-  if (!status) return 'Unknown';
-  return status.charAt(0).toUpperCase() + status.slice(1);
-}
+const STATUS = {
+  active: ['نشط', 'Active', 'success'],
+  pending: ['بانتظار التفعيل', 'Pending', 'warning'],
+  suspended: ['موقوف', 'Suspended', 'critical'],
+};
 
 export default function EmployeePage() {
+  const [me, setMe] = useState(null);
   const [employees, setEmployees] = useState([]);
-  const [currentEmployee, setCurrentEmployee] = useState(null);
-  const [permissions, setPermissions] = useState([]);
-
+  const [branches, setBranches] = useState([]);
+  const [roles, setRoles] = useState({});
+  const [names, setNames] = useState({});
   const [loading, setLoading] = useState(true);
   const [savingId, setSavingId] = useState(null);
   const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
+  const [message, setMessage] = useState('');
 
-  const [selectedRoles, setSelectedRoles] = useState({});
+  const isAdmin = (me?.permissions || []).includes('employees.manage');
 
-  const isAdmin = permissions.includes('employees.manage');
-
-  async function getToken() {
-    const token = await shopify.auth.idToken();
-
-    if (!token) {
-      throw new Error('Shopify authentication token was not returned.');
-    }
-
-    return token;
-  }
-
-  async function apiRequest(path, options = {}) {
-    const token = await getToken();
-
-    const response = await fetch(`${WORKER_URL}${path}`, {
-      ...options,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...options.headers,
-      },
-    });
-
-    const result = await response.json();
-
-    if (!response.ok || !result.success) {
-      throw new Error(
-        result.error || `API error: ${response.status}`
-      );
-    }
-
-    return result;
-  }
-
-  async function loadEmployees() {
+  async function load() {
     try {
-      setLoading(true);
-      setError('');
-      setSuccess('');
-
-      const profile = await apiRequest('/api/me');
-
-      setCurrentEmployee(profile.employee || null);
-      setPermissions(profile.permissions || []);
-
-      if (!profile.permissions?.includes('employees.manage')) {
-        setEmployees([]);
-        return;
-      }
-
-      const result = await apiRequest('/api/admin/employees');
-
-      const list = result.employees || [];
-
-      setEmployees(list);
-
-      const roleMap = {};
-
-      list.forEach(employee => {
-        roleMap[employee.id] = employee.role_code || 'sales';
-      });
-
-      setSelectedRoles(roleMap);
-
+      setLoading(true); setError('');
+      const profile = await loadMe();
+      setMe(profile);
+      if (!(profile.permissions || []).includes('employees.manage')) return;
+      const [list, branchList] = await Promise.all([
+        api('/api/admin/employees'),
+        api('/api/branches').catch(() => ({ branches: [] })),
+      ]);
+      setEmployees(list.employees || []);
+      setBranches(branchList.branches || []);
+      setRoles(Object.fromEntries((list.employees || []).map(e => [e.id, e.role_code || 'sales'])));
+      setNames(Object.fromEntries((list.employees || []).map(e => [e.id, e.display_name || ''])));
     } catch (err) {
-      console.error('Employee loading error:', err);
-      setError(err.message || 'Unable to load employees.');
+      setError(err.message);
     } finally {
       setLoading(false);
     }
   }
+  useEffect(() => { load(); }, []);
 
-  async function performAction(employee, action) {
+  async function act(employee, action, extra = {}) {
     try {
-      setSavingId(employee.id);
-      setError('');
-      setSuccess('');
-
-      const body = {
-        employeeId: employee.id,
-        action,
-      };
-
-      if (action === 'activate') {
-        body.roleCode = selectedRoles[employee.id] || 'sales';
-      }
-
-      if (action === 'set_role') {
-        body.roleCode = selectedRoles[employee.id] || 'sales';
-      }
-
-      await apiRequest('/api/admin/employees', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      });
-
-      const messages = {
-        activate: 'Employee activated successfully.',
-        suspend: 'Employee suspended successfully.',
-        set_role: 'Employee role updated successfully.',
-      };
-
-      setSuccess(messages[action] || 'Employee updated successfully.');
-
-      await loadEmployees();
-
+      setSavingId(employee.id); setError(''); setMessage('');
+      await post('/api/admin/employees', { employeeId: employee.id, action, ...extra });
+      setMessage(tr('تم تحديث الموظف', 'Employee updated'));
+      await load();
     } catch (err) {
-      console.error('Employee action error:', err);
-      setError(err.message || 'Unable to update employee.');
+      setError(err.message);
     } finally {
       setSavingId(null);
     }
   }
 
-  function updateSelectedRole(employeeId, roleCode) {
-    setSelectedRoles(previous => ({
-      ...previous,
-      [employeeId]: roleCode,
-    }));
-  }
-
-  useEffect(() => {
-    loadEmployees();
-  }, []);
-
-  const activeCount = employees.filter(
-    employee => employee.status === 'active'
-  ).length;
-
-  const pendingCount = employees.filter(
-    employee => employee.status === 'pending'
-  ).length;
-
-  const suspendedCount = employees.filter(
-    employee => employee.status === 'suspended'
-  ).length;
-
-  if (loading) {
-    return (
-      <s-page heading="Employee Management">
-        <s-section>
-          <s-banner tone="info">
-            Loading employees...
-          </s-banner>
-        </s-section>
-      </s-page>
-    );
-  }
-
+  if (loading) return <s-page heading={tr('الفريق', 'Team')}><Loading /></s-page>;
   if (!isAdmin) {
     return (
-      <s-page heading="Employee Management">
-        <s-section>
-          <s-banner tone="critical">
-            You do not have permission to manage employees.
-            Please contact your administrator.
-          </s-banner>
-        </s-section>
+      <s-page heading={tr('الفريق', 'Team')}>
+        <LanguageSwitch slot="secondary-actions" />
+        <Notice error={error} />
+        <s-banner tone="info">{tr('إدارة الفريق متاحة لمدير النظام فقط.', 'Team management is available to admins only.')}</s-banner>
       </s-page>
     );
   }
 
+  const count = status => employees.filter(e => e.status === status).length;
+  const branchName = id => branches.find(b => b.location_id === id)?.location_name;
+
   return (
-    <s-page heading="Employee Management">
+    <s-page heading={tr('الفريق', 'Team')}>
+      <LanguageSwitch slot="secondary-actions" />
+      <s-button slot="primary-action" variant="primary" onClick={load} disabled={savingId !== null}>{tr('تحديث', 'Refresh')}</s-button>
+      <Notice error={error} message={message} />
 
-      <s-button
-        slot="primary-action"
-        variant="primary"
-        onClick={loadEmployees}
-        disabled={loading || savingId !== null}
-      >
-        Refresh employees
-      </s-button>
-
-      {error && (
-        <s-section>
-          <s-banner tone="critical">
-            {error}
-          </s-banner>
-        </s-section>
-      )}
-
-      {success && (
-        <s-section>
-          <s-banner tone="success">
-            {success}
-          </s-banner>
-        </s-section>
-      )}
-
-      <s-section heading="Employee overview">
-        <s-grid>
-
-          <s-grid-item>
-            <s-box padding="base" border="base" borderRadius="base">
-              <s-heading>{employees.length}</s-heading>
-              <s-text color="subdued">Total employees</s-text>
-            </s-box>
-          </s-grid-item>
-
-          <s-grid-item>
-            <s-box padding="base" border="base" borderRadius="base">
-              <s-heading>{activeCount}</s-heading>
-              <s-text color="subdued">Active employees</s-text>
-            </s-box>
-          </s-grid-item>
-
-          <s-grid-item>
-            <s-box padding="base" border="base" borderRadius="base">
-              <s-heading>{pendingCount}</s-heading>
-              <s-text color="subdued">Pending approval</s-text>
-            </s-box>
-          </s-grid-item>
-
-          <s-grid-item>
-            <s-box padding="base" border="base" borderRadius="base">
-              <s-heading>{suspendedCount}</s-heading>
-              <s-text color="subdued">Suspended employees</s-text>
-            </s-box>
-          </s-grid-item>
-
-        </s-grid>
+      <s-section>
+        <Row justify="flex-start">
+          <s-badge>{tr('الإجمالي', 'Total')}: {employees.length}</s-badge>
+          <s-badge tone="success">{tr('نشط', 'Active')}: {count('active')}</s-badge>
+          <s-badge tone="warning">{tr('بانتظار التفعيل', 'Pending')}: {count('pending')}</s-badge>
+          <s-badge tone="critical">{tr('موقوف', 'Suspended')}: {count('suspended')}</s-badge>
+        </Row>
+        <div style={{ marginTop: '8px' }}>
+          <s-text color="subdued">
+            {tr('يظهر الموظف الجديد هنا بعد أول فتح للتطبيق. السائقون يعملون في Shipday ولا يحتاجون هذا التطبيق. موظفو الفروع يحتاجون فرعاً محدداً.', 'New staff appear here after first opening the app. Drivers work in Shipday and do not need this app. Branch staff need a branch assigned.')}
+          </s-text>
+        </div>
       </s-section>
 
-      <s-section heading="Employees">
+      <s-section>
+        <div style={{ display: 'grid', gap: '10px' }}>
+          {employees.map(employee => {
+            const isSelf = Number(employee.id) === Number(me?.employee?.id);
+            const saving = savingId === employee.id;
+            const [sar, sen, tone] = STATUS[employee.status] || [employee.status, employee.status, 'neutral'];
+            const role = roles[employee.id] || employee.role_code || 'sales';
+            return (
+              <div key={employee.id} style={{ border: '1px solid #e1e3e5', borderRadius: '12px', padding: '12px', background: '#fff' }}>
+                <Row>
+                  <s-stack gap="small-200">
+                    <Row justify="flex-start">
+                      <s-text emphasis="bold">{employee.display_name || employee.email || `${tr('موظف', 'Employee')} #${employee.id}`}</s-text>
+                      <s-badge tone={tone}>{tr(sar, sen)}</s-badge>
+                      <s-badge>{roleLabel(employee.role_code)}</s-badge>
+                      {isSelf && <s-badge tone="info">{tr('أنت', 'You')}</s-badge>}
+                    </Row>
+                    <s-text color="subdued">
+                      {employee.email || tr('بدون بريد', 'No email')} · {tr('آخر ظهور', 'Last seen')} {formatDate(employee.last_seen_at)}
+                      {employee.role_code === 'branch_staff' && ` · ${tr('الفرع', 'Branch')}: ${branchName(employee.branch_location_id) || tr('غير محدد', 'not set')}`}
+                    </s-text>
+                  </s-stack>
+                  <Row justify="flex-end">
+                    {!isSelf && employee.status === 'pending' && <s-button variant="primary" disabled={saving} onClick={() => act(employee, 'activate', { roleCode: role })}>{tr('تفعيل', 'Activate')}</s-button>}
+                    {!isSelf && employee.status === 'suspended' && <s-button variant="primary" disabled={saving} onClick={() => act(employee, 'activate', { roleCode: role })}>{tr('إعادة التفعيل', 'Reactivate')}</s-button>}
+                    {!isSelf && employee.status === 'active' && <s-button variant="secondary" tone="critical" disabled={saving} onClick={() => act(employee, 'suspend')}>{tr('إيقاف', 'Suspend')}</s-button>}
+                  </Row>
+                </Row>
 
-        {employees.length === 0 ? (
-          <s-banner tone="info">
-            No employees found.
-          </s-banner>
-        ) : (
-          <s-table>
-
-            <s-table-header-row>
-              <s-table-header listSlot="primary">
-                Employee
-              </s-table-header>
-
-              <s-table-header>
-                Shopify User ID
-              </s-table-header>
-
-              <s-table-header>
-                Role
-              </s-table-header>
-
-              <s-table-header>
-                Status
-              </s-table-header>
-
-              <s-table-header>
-                Branch
-              </s-table-header>
-
-              <s-table-header>
-                Actions
-              </s-table-header>
-            </s-table-header-row>
-
-            <s-table-body>
-              {employees.map(employee => {
-                const isSelf =
-                  Number(employee.id) === Number(currentEmployee?.id);
-
-                const isSaving = savingId === employee.id;
-
-                const selectedRole =
-                  selectedRoles[employee.id] || employee.role_code || 'sales';
-
-                return (
-                  <s-table-row key={employee.id}>
-
-                    <s-table-cell>
-                      <s-stack gap="small">
-                        <s-text emphasis="bold">
-                          {employee.display_name || employee.email || `Employee #${employee.id}`}
-                        </s-text>
-
-                        {employee.email && (
-                          <s-text color="subdued">
-                            {employee.email}
-                          </s-text>
-                        )}
-
-                        {isSelf && (
-                          <s-badge tone="info">You</s-badge>
-                        )}
-                      </s-stack>
-                    </s-table-cell>
-
-                    <s-table-cell>
-                      {employee.shopify_user_id || '-'}
-                    </s-table-cell>
-
-                    <s-table-cell>
-                      {isSelf ? (
-                        roleLabel(employee.role_code)
-                      ) : (
-                        <s-select
-                          label="Employee role"
-                          labelAccessibilityVisibility="hidden"
-                          value={selectedRole}
-                          disabled={isSaving}
-                          onChange={event =>
-                            updateSelectedRole(
-                              employee.id,
-                              event.currentTarget.value
-                            )
-                          }
-                        >
-                          {ROLE_OPTIONS.map(role => (
-                            <s-option
-                              key={role.value}
-                              value={role.value}
-                            >
-                              {role.label}
-                            </s-option>
-                          ))}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: '10px', marginTop: '10px', alignItems: 'end' }}>
+                  <Row justify="flex-start">
+                    <div style={{ flex: '1 1 150px' }}>
+                      <s-text-field label={tr('الاسم الظاهر', 'Display name')} value={names[employee.id] || ''} disabled={saving} onInput={e => setNames({ ...names, [employee.id]: readValue(e) })} />
+                    </div>
+                    <s-button variant="tertiary" disabled={saving || !(names[employee.id] || '').trim() || names[employee.id] === employee.display_name}
+                      onClick={() => act(employee, 'set_name', { displayName: names[employee.id] })}>{tr('حفظ', 'Save')}</s-button>
+                  </Row>
+                  {!isSelf && (
+                    <Row justify="flex-start">
+                      <div style={{ flex: '1 1 150px' }}>
+                        <s-select label={tr('الدور', 'Role')} value={role} disabled={saving} onChange={e => setRoles({ ...roles, [employee.id]: readValue(e) })}>
+                          {ROLES.map(r => <s-option key={r.value} value={r.value}>{tr(r.ar, r.en)}</s-option>)}
                         </s-select>
+                      </div>
+                      {employee.status === 'active' && (
+                        <s-button variant="tertiary" disabled={saving || role === employee.role_code} onClick={() => act(employee, 'set_role', { roleCode: role })}>{tr('حفظ الدور', 'Save role')}</s-button>
                       )}
-                    </s-table-cell>
-
-                    <s-table-cell>
-                      <s-badge tone={statusTone(employee.status)}>
-                        {readableStatus(employee.status)}
-                      </s-badge>
-                    </s-table-cell>
-
-                    <s-table-cell>
-                      {employee.branch_location_id || 'Not assigned'}
-                    </s-table-cell>
-
-                    <s-table-cell>
-                      <s-stack gap="small">
-
-                        {!isSelf && employee.status === 'pending' && (
-                          <s-button
-                            variant="primary"
-                            disabled={isSaving}
-                            loading={isSaving}
-                            onClick={() =>
-                              performAction(employee, 'activate')
-                            }
-                          >
-                            Activate
-                          </s-button>
-                        )}
-
-                        {!isSelf && employee.status === 'active' && (
-                          <>
-                            <s-button
-                              variant="secondary"
-                              disabled={
-                                isSaving ||
-                                selectedRole === employee.role_code
-                              }
-                              loading={isSaving}
-                              onClick={() =>
-                                performAction(employee, 'set_role')
-                              }
-                            >
-                              Save role
-                            </s-button>
-
-                            <s-button
-                              variant="secondary"
-                              tone="critical"
-                              disabled={isSaving}
-                              onClick={() =>
-                                performAction(employee, 'suspend')
-                              }
-                            >
-                              Suspend
-                            </s-button>
-                          </>
-                        )}
-
-                        {!isSelf && employee.status === 'suspended' && (
-                          <s-button
-                            variant="primary"
-                            disabled={isSaving}
-                            loading={isSaving}
-                            onClick={() =>
-                              performAction(employee, 'activate')
-                            }
-                          >
-                            Reactivate
-                          </s-button>
-                        )}
-
-                        {isSelf && (
-                          <s-text color="subdued">
-                            Own account protected
-                          </s-text>
-                        )}
-
-                      </s-stack>
-                    </s-table-cell>
-
-                  </s-table-row>
-                );
-              })}
-            </s-table-body>
-
-          </s-table>
-        )}
-
+                    </Row>
+                  )}
+                  {!isSelf && (employee.role_code === 'branch_staff' || role === 'branch_staff') && (
+                    <s-select label={tr('الفرع', 'Branch')} value={employee.branch_location_id || ''} disabled={saving}
+                      onChange={e => act(employee, 'set_branch', { locationId: readValue(e) || null })}>
+                      <s-option value="">{tr('بدون فرع', 'No branch')}</s-option>
+                      {branches.map(b => <s-option key={b.location_id} value={b.location_id}>{b.location_name}</s-option>)}
+                    </s-select>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </s-section>
-
-      <s-section heading="Current administrator">
-        <s-box padding="base" border="base" borderRadius="base">
-          <s-stack gap="small">
-            <s-text emphasis="bold">
-              {currentEmployee?.display_name ||
-                currentEmployee?.email ||
-                'Current employee'}
-            </s-text>
-
-            <s-text color="subdued">
-              Shopify User ID: {currentEmployee?.shopify_user_id || '-'}
-            </s-text>
-
-            <s-badge tone="success">
-              {roleLabel(currentEmployee?.role_code)}
-            </s-badge>
-          </s-stack>
-        </s-box>
-      </s-section>
-
     </s-page>
   );
 }
