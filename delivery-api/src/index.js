@@ -3217,8 +3217,13 @@ async function handleSalesWorkflow(request, env, auth, path) {
       return json({ success: false, error: "Choose available or unavailable after checking stock" }, 400);
     }
 
-    const denied = await authorizeOrderWork(env, auth, orderId);
-    if (denied) return denied;
+    // Warehouse confirms stock for any order (no claim needed); Sales keep the
+    // original rule (own orders, or supervisors via orders.reassign).
+    const isWarehouse = await hasPermission(env.DB, auth.employee.id, "orders.inventory_update");
+    if (!isWarehouse) {
+      const denied = await authorizeOrderWork(env, auth, orderId);
+      if (denied) return denied;
+    }
 
     const before = await env.DB.prepare(`
       SELECT stock_status, stock_notes, stage FROM sales_order_workflows
@@ -3228,7 +3233,9 @@ async function handleSalesWorkflow(request, env, auth, path) {
     if (before && !STOCK_EDITABLE_STAGES.has(before.stage)) {
       return json({
         success: false,
-        error: "The stock check is locked because this order has already moved past customer confirmation",
+        error: before.stage === "in_fulfillment"
+          ? "Stock for this order is confirmed at the branch or after booking, not here"
+          : "The stock check is locked because this order has already moved past customer confirmation",
       }, 409);
     }
 
@@ -3251,13 +3258,20 @@ async function handleSalesWorkflow(request, env, auth, path) {
         updated_at = CURRENT_TIMESTAMP
     `).bind(shop, orderId, stockStatus, stockNotes, auth.employee.id, nextStage).run();
 
-    const workflow = await loadSalesWorkflow(env.DB, shop, orderId);
     await logActivity(env.DB, {
       shop, actorId: auth.employee.id, action: "sales.stock_check",
       entityType: "shopify_order", entityId: orderId, before,
-      after: { stock_status: stockStatus, stock_notes: stockNotes, stage: workflow.stage },
+      after: { stock_status: stockStatus, stock_notes: stockNotes, stage: nextStage },
     });
-    return json({ success: true, message: "Stock check saved", workflow });
+
+    // Confirmed stock: apply the checkout fulfillment type if none is set yet.
+    let appliedType = null;
+    if (stockStatus === "available") {
+      try { appliedType = await engine.applyCheckoutType(env, shop, orderId, auth.employee.id); }
+      catch (error) { console.error("Checkout type not applied", String(error?.message || error).slice(0, 120)); }
+    }
+    const workflow = await loadSalesWorkflow(env.DB, shop, orderId);
+    return json({ success: true, message: "Stock check saved", workflow, appliedType });
   }
 
   // POST /api/orders/workflow/contact — record a customer contact outcome

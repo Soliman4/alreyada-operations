@@ -16,7 +16,15 @@
 
 export const SHOPIFY_API_VERSION = "2026-07";
 
+// All values the database accepts (kept for existing data and isolated legacy flows).
 export const FULFILLMENT_TYPES = ["pickup", "bosta", "gdl", "express", "vip_express"];
+
+// Final business model: exactly three methods can be chosen.
+// Bosta and VIP Express remain in the schema/code, isolated and not selectable.
+export const ACTIVE_TYPES = ["pickup", "gdl", "express"];
+
+// Types booked on the shared Delivery Management calendar.
+export const CALENDAR_TYPES = new Set(["gdl", "express"]);
 
 const TYPE_START = {
   pickup: "pickup_branch_pending",
@@ -31,7 +39,7 @@ const HANDOFF_STATUSES = new Set([
   "pickup_ready", "pickup_collected",
   "bosta_ready_to_ship", "bosta_shipped", "bosta_delivered", "bosta_returned",
   "gdl_booked", "gdl_delivered", "gdl_failed",
-  "express_ready", "express_delivered", "express_failed",
+  "express_scheduled", "express_ready", "express_delivered", "express_failed",
   "vip_ready", "vip_delivered", "vip_failed",
 ]);
 
@@ -53,6 +61,11 @@ const SETTINGS_DEFAULTS = {
   // Shopify delivery categories Shipday is assumed to import. Unverified until
   // the Shipday check; admins can change it in Settings.
   "shipday.import_categories": ["local"],
+  // Pickup collection notice. Shopify does not document which template the API
+  // sends for PICK_UP fulfillments, so this stays off until a test order shows
+  // the "Picked up by customer" notice (not the shipping email). When on, it is
+  // applied only to Shopify local-pickup fulfillment orders.
+  "pickup.notify_on_collect": false,
 };
 
 const ORDER_GID = /^gid:\/\/shopify\/Order\/\d+$/;
@@ -77,6 +90,12 @@ export function slugify(value) {
 export function cairoDate(date = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(date);
+}
+
+export function cairoTime(date = new Date()) {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Africa/Cairo", hour: "2-digit", minute: "2-digit", hour12: false,
   }).format(date);
 }
 
@@ -109,11 +128,13 @@ export function desiredManagedTags(workflow, booking, branchSlug) {
   const tags = [];
   if (!workflow || !workflow.fulfillment_type || workflow.stage === "cancelled") return tags;
   tags.push(`fulfillment_${workflow.fulfillment_type}`);
-  if (workflow.fulfillment_type === "gdl" && booking && booking.status !== "cancelled") {
+  // GDL and Express both book on the shared calendar: date + route tags.
+  if (CALENDAR_TYPES.has(workflow.fulfillment_type) && booking && booking.status !== "cancelled") {
     tags.push(`delivery_date_${booking.delivery_date}`);
     if (booking.route_code) tags.push(`route_${slugify(booking.route_code)}`);
   }
-  if ((workflow.fulfillment_type === "express" || workflow.fulfillment_type === "vip_express") && workflow.scheduled_date) {
+  // Legacy VIP Express (isolated): manually agreed date.
+  if (workflow.fulfillment_type === "vip_express" && workflow.scheduled_date) {
     tags.push(`delivery_date_${workflow.scheduled_date}`);
   }
   if (workflow.fulfillment_type === "pickup" && branchSlug) {
@@ -239,6 +260,12 @@ export function createEngine(deps) {
     return null;
   }
 
+  // Warehouse staff: inventory permission without the branch (pickup) permission.
+  // Branch staff also hold orders.inventory_update, so pickup.manage decides scope.
+  function isCentralStaff(perms) {
+    return perms.has("orders.reassign") || (perms.has("orders.inventory_update") && !perms.has("pickup.manage"));
+  }
+
   // Branch staff may act only on their own branch (admins/supervisors on any).
   function branchAllowed(auth, perms, locationId) {
     if (perms.has("orders.reassign")) return true;
@@ -334,7 +361,7 @@ export function createEngine(deps) {
   async function computeDesiredTags(db, shop, orderId) {
     const workflow = await db.prepare(`SELECT * FROM sales_order_workflows WHERE shop_domain = ? AND shopify_order_id = ?`)
       .bind(shop, orderId).first();
-    const booking = workflow?.fulfillment_type === "gdl" ? await loadBooking(db, shop, orderId) : null;
+    const booking = CALENDAR_TYPES.has(workflow?.fulfillment_type) ? await loadBooking(db, shop, orderId) : null;
     const branch = workflow?.fulfillment_type === "pickup" ? await loadBranch(db, shop, workflow.pickup_location_id) : null;
     return desiredManagedTags(workflow, booking, branch?.slug || null);
   }
@@ -504,7 +531,11 @@ export function createEngine(deps) {
           userErrors { field message }
         }
       }
-    `, { fulfillment: { notifyCustomer: false, lineItemsByFulfillmentOrder: moved.map(id => ({ fulfillmentOrderId: id })) } });
+    `, { fulfillment: {
+      // Pickup notice only for local-pickup fulfillment orders and only when enabled.
+      notifyCustomer: Boolean(desired.notifyOnCollect) && open.every(fo => fo.deliveryMethod?.methodType === "PICK_UP"),
+      lineItemsByFulfillmentOrder: moved.map(id => ({ fulfillmentOrderId: id })),
+    } });
     const errs = userErrorsOf(res?.fulfillmentCreate);
     if (errs.length) throw new Error(errs.join("; "));
     const fulfillmentId = res?.fulfillmentCreate?.fulfillment?.id || null;
@@ -634,6 +665,15 @@ export function createEngine(deps) {
     const desiredTags = desiredManagedTags(workflow, booking, branch?.slug || null);
     const isMine = assignment && Number(assignment.assigned_employee_id) === Number(auth.employee.id);
 
+    // For checkout local-pickup orders Shopify already knows the chosen location:
+    // offer it as the suggested branch (needs the fulfillment-order scope).
+    let suggestedBranchId = null;
+    try {
+      const fos = await fetchFulfillmentOrders(env, shop, orderId);
+      const pickupFo = fos.find(f => f.deliveryMethod?.methodType === "PICK_UP" && f.assignedLocation?.location?.id);
+      suggestedBranchId = pickupFo?.assignedLocation?.location?.id || null;
+    } catch { /* scope not granted yet */ }
+
     return json({
       success: true,
       order,
@@ -643,6 +683,8 @@ export function createEngine(deps) {
       booking: booking || null,
       branch: branch || null,
       suggestedType,
+      suggestedBranchId,
+      activeTypes: ACTIVE_TYPES,
       tracking: trackingFromOrder(order),
       tags: {
         current: order.tags || [],
@@ -688,20 +730,47 @@ export function createEngine(deps) {
     `).bind(booking.id, auth.employee.id, JSON.stringify({ status: booking.status }), JSON.stringify({ status: "cancelled" }), JSON.stringify({ reason })).run();
   }
 
+  // Creates the operational record for an order that nobody has touched yet.
+  async function ensureWorkflowRow(db, shop, orderId, orderName) {
+    await db.prepare(`
+      INSERT OR IGNORE INTO sales_order_workflows (shop_domain, shopify_order_id, order_name, stage)
+      VALUES (?, ?, ?, 'stock_check')
+    `).bind(shop, orderId, orderName || null).run();
+    return await loadWorkflowRow(db, shop, orderId);
+  }
+
+  // Sales stage a calendar order returns to when its type is (re)chosen.
+  function calendarStageFor(workflow) {
+    if (workflow.stock_status !== "available") return "stock_check";
+    if (["ready_to_contact", "customer_contacted", "awaiting_callback", "needs_modification", "awaiting_shipping_method"].includes(workflow.stage)) return workflow.stage;
+    return workflow.contact_status === "customer_confirmed" ? "awaiting_shipping_method" : "ready_to_contact";
+  }
+
   async function handleSetType(env, auth, perms, body) {
     const shop = auth.employee.shop_domain;
     const orderId = String(body.orderId || "");
     const type = String(body.type || "");
     const reason = cleanText(body.reason, 500);
     if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
-    if (!FULFILLMENT_TYPES.includes(type)) return json({ success: false, error: "Unknown fulfillment type" }, 400);
-    if (!perms.has("orders.sales_update")) return forbidden();
-    const denied = await ownsOrReassign(env, auth, perms, orderId);
-    if (denied) return denied;
+    if (!ACTIVE_TYPES.includes(type)) return json({ success: false, error: "Choose POS Branch Pickup, Local GDL or Express" }, 400);
 
-    const workflow = await loadWorkflowRow(env.DB, shop, orderId);
-    if (!workflow || !["awaiting_shipping_method", "in_fulfillment"].includes(workflow.stage)) {
-      return json({ success: false, error: "The customer must confirm the order before choosing fulfillment" }, 409);
+    const order = await fetchOrder(env, shop, orderId);
+    if (!order) return json({ success: false, error: "Order not found in Shopify" }, 404);
+    let workflow = await loadWorkflowRow(env.DB, shop, orderId);
+
+    // Sales/supervisors (owner rule) may set or change the type. Warehouse and
+    // branch staff may only apply the first type, e.g. the one from checkout.
+    const salesAllowed = perms.has("orders.sales_update") && !(await ownsOrReassign(env, auth, perms, orderId));
+    const initialAllowed = (perms.has("orders.inventory_update") || perms.has("pickup.manage")) && !workflow?.fulfillment_type;
+    if (!salesAllowed && !initialAllowed) {
+      return perms.has("orders.sales_update")
+        ? await ownsOrReassign(env, auth, perms, orderId)
+        : forbidden();
+    }
+
+    workflow = workflow || await ensureWorkflowRow(env.DB, shop, orderId, order.name);
+    if (["completed", "cancelled"].includes(workflow.stage)) {
+      return json({ success: false, error: "This order is already closed" }, 409);
     }
     if (workflow.fulfillment_type === type) return json({ success: false, error: "This fulfillment type is already selected" }, 409);
     if (workflow.fulfillment_status && FINAL_STATUSES.has(workflow.fulfillment_status)) {
@@ -714,14 +783,14 @@ export function createEngine(deps) {
       return json({ success: false, error: "A reason is required when changing the fulfillment type" }, 400);
     }
 
-    const order = await fetchOrder(env, shop, orderId);
     const checkoutCategory = order?.shippingLines?.nodes?.[0]?.deliveryCategory || null;
     const importCategories = await getSetting(env.DB, shop, "shipday.import_categories") || [];
     const suggested = await suggestedTypeFor(env.DB, shop, order);
     const shipdayAction = shipdayActionFor(type, checkoutCategory, importCategories);
 
+    // Leaving a calendar type releases its slot (capacity freed by the trigger rules).
     const booking = await loadBooking(env.DB, shop, orderId);
-    if (workflow.fulfillment_type === "gdl" && booking) {
+    if (CALENDAR_TYPES.has(workflow.fulfillment_type) && booking && booking.status !== "cancelled") {
       await cancelActiveBooking(env, auth, booking, `type changed to ${type}`);
     }
 
@@ -732,10 +801,12 @@ export function createEngine(deps) {
       fulfillment_status: TYPE_START[type],
       fulfillment_updated_by_employee_id: auth.employee.id,
       fulfillment_updated_at: nowIso(),
-      stage: "in_fulfillment",
+      // POS goes straight to the branch flow; GDL/Express keep the sales stage
+      // until the delivery date is confirmed on the calendar.
+      stage: type === "pickup" ? "in_fulfillment" : calendarStageFor(workflow),
       pickup_location_id: type === "pickup" ? workflow.pickup_location_id : null,
-      scheduled_date: type === "express" || type === "vip_express" ? workflow.scheduled_date : null,
-      scheduled_window: type === "express" || type === "vip_express" ? workflow.scheduled_window : null,
+      scheduled_date: null,
+      scheduled_window: null,
       shipday_action: shipdayAction,
       shipday_action_reason: shipdayAction ? `type ${workflow.fulfillment_type || "none"} → ${type}; checkout category ${checkoutCategory || "unknown"}` : null,
       shipday_action_done_by_employee_id: null,
@@ -756,24 +827,27 @@ export function createEngine(deps) {
 
   // Transition table: action -> { types, from, to, permission(s), owner?, branch? }
   const ACTIONS = {
-    // Branch Pickup
-    set_branch: { types: ["pickup"], from: ["pickup_branch_pending", "pickup_preparing"], to: "pickup_preparing", perms: ["orders.sales_update", "orders.reassign"], owner: true },
-    mark_ready: { types: ["pickup"], from: ["pickup_preparing"], to: "pickup_ready", perms: ["pickup.manage"], branch: true },
-    handover: { types: ["pickup"], from: ["pickup_ready"], to: "pickup_collected", perms: ["pickup.manage"], branch: true },
+    // POS Branch Pickup
+    set_branch: { types: ["pickup"], from: ["pickup_branch_pending", "pickup_preparing"], to: "pickup_preparing", perms: ["orders.sales_update", "orders.reassign", "pickup.manage", "orders.inventory_update"] },
+    // Verify stock at the branch, reserve it there, notify "ready for pickup".
+    mark_ready: { types: ["pickup"], from: ["pickup_preparing"], to: "pickup_ready", perms: ["pickup.manage", "orders.inventory_update", "orders.reassign"], branch: true },
+    handover: { types: ["pickup"], from: ["pickup_ready"], to: "pickup_collected", perms: ["pickup.manage", "orders.reassign"], branch: true },
     // Bosta
     confirm_address: { types: ["bosta"], from: ["bosta_address_pending"], to: "bosta_ready_to_ship", perms: ["orders.sales_update", "orders.reassign"], owner: true },
     mark_shipped: { types: ["bosta"], from: ["bosta_ready_to_ship"], to: "bosta_shipped", perms: ["orders.inventory_update", "dispatch.manage"] },
     mark_returned: { types: ["bosta"], from: ["bosta_shipped", "bosta_ready_to_ship"], to: "bosta_returned", perms: ["orders.inventory_update", "dispatch.manage"], reason: true },
-    // GDL
-    book: { types: ["gdl"], from: ["gdl_booking_pending", "gdl_booked"], to: "gdl_booked", perms: ["delivery.booking.manage"], owner: true },
-    cancel_booking: { types: ["gdl"], from: ["gdl_booked"], to: "gdl_booking_pending", perms: ["delivery.booking.manage"], owner: true, reason: true },
-    // Express / VIP
-    set_window: { types: ["express", "vip_express"], from: ["express_pending", "express_scheduled", "vip_approved", "vip_scheduled"], to: null, perms: ["dispatch.manage"] },
-    mark_packed: { types: ["express", "vip_express"], from: ["express_scheduled", "vip_scheduled"], to: null, perms: ["dispatch.manage", "orders.inventory_update"] },
-    mark_ready_for_driver: { types: ["express", "vip_express"], from: ["express_packed", "vip_packed"], to: null, perms: ["dispatch.manage"] },
-    // Delivery outcome (Shipday-delivered types) - recorded by the Shipping Team
+    // Shared calendar (Local GDL + Express): book / reschedule / cancel
+    book: { types: ["gdl", "express"], from: ["gdl_booking_pending", "gdl_booked", "express_pending", "express_scheduled"], to: null, perms: ["delivery.booking.manage"], owner: true },
+    cancel_booking: { types: ["gdl", "express"], from: ["gdl_booked", "express_scheduled"], to: null, perms: ["delivery.booking.manage"], owner: true, reason: true },
+    // Express: Shipping Team reviews and assigns the driver in Shipday
+    assign_shipday: { types: ["express"], from: ["express_scheduled"], to: "express_ready", perms: ["dispatch.manage"] },
+    // Legacy VIP Express (isolated, not selectable)
+    set_window: { types: ["vip_express"], from: ["vip_approved", "vip_scheduled"], to: null, perms: ["dispatch.manage"] },
+    mark_packed: { types: ["vip_express"], from: ["vip_scheduled"], to: null, perms: ["dispatch.manage", "orders.inventory_update"] },
+    mark_ready_for_driver: { types: ["vip_express"], from: ["vip_packed"], to: null, perms: ["dispatch.manage"] },
+    // Delivery outcome (Shipday executes) - recorded by the Shipping Team
     mark_delivered: { types: ["gdl", "express", "vip_express", "bosta"], from: ["gdl_booked", "express_ready", "vip_ready", "bosta_shipped"], to: null, perms: ["dispatch.manage", "orders.reassign"] },
-    mark_failed: { types: ["gdl", "express", "vip_express"], from: ["gdl_booked", "express_ready", "vip_ready"], to: null, perms: ["dispatch.manage", "orders.reassign"], reason: true },
+    mark_failed: { types: ["gdl", "express", "vip_express"], from: ["gdl_booked", "express_scheduled", "express_ready", "vip_ready"], to: null, perms: ["dispatch.manage", "orders.reassign"], reason: true },
     // Shipday follow-up confirmation
     shipday_done: { types: FULFILLMENT_TYPES, from: null, to: undefined, perms: ["dispatch.manage", "orders.reassign"] },
     // Read tracking from Shopify fulfillments (Bosta etc.)
@@ -820,39 +894,75 @@ export function createEngine(deps) {
         if (!LOCATION_GID.test(locationId)) return json({ success: false, error: "Choose a branch" }, 400);
         const branch = await loadBranch(env.DB, shop, locationId);
         if (!branch || !branch.pickup_enabled) return json({ success: false, error: "This location is not enabled as a pickup branch in Settings" }, 400);
+        // Sales choose for their own orders; branch/warehouse staff and supervisors for any.
+        if (!perms.has("orders.reassign") && !perms.has("pickup.manage") && !perms.has("orders.inventory_update")) {
+          const denied = await ownsOrReassign(env, auth, perms, orderId);
+          if (denied) return denied;
+        }
         fields.pickup_location_id = locationId;
-        message = "Branch saved";
-        // Reserve stock at the branch by moving the fulfillment order (live mode only).
+        message = "Branch saved. The branch now confirms stock.";
+        break;
+      }
+      case "mark_ready": {
+        // Branch staff (pickup.manage) act only at their own branch; warehouse
+        // staff (no pickup.manage) and supervisors may confirm for any branch.
+        if (!isCentralStaff(perms) && !branchAllowed(auth, perms, workflow.pickup_location_id)) {
+          return forbidden("This order belongs to another branch");
+        }
+        // 1) Verify availability at the selected Shopify Location (never assumed).
+        // If Shopify already assigned the order to this branch, its units are already
+        // committed there (and excluded from "available"), so no extra stock is needed.
+        let alreadyCommittedHere = false;
+        try {
+          const fos = await fetchFulfillmentOrders(env, shop, orderId);
+          const open = fos.filter(f => ["OPEN", "SCHEDULED", "IN_PROGRESS"].includes(f.status));
+          alreadyCommittedHere = open.length > 0 && open.every(f => f.assignedLocation?.location?.id === workflow.pickup_location_id);
+        } catch {
+          alreadyCommittedHere = false; // fulfillment-order scope not granted yet: check stock normally
+        }
+        const order = await fetchOrder(env, shop, orderId);
+        const shortages = [];
+        for (const line of alreadyCommittedHere ? [] : (order?.lineItems?.nodes || [])) {
+          const itemId = line.variant?.inventoryItem?.id;
+          if (!itemId) continue;
+          const data = await shopifyGraphQL(env, shop, `#graphql
+            query AlreyadaStock($id: ID!, $loc: ID!) {
+              inventoryItem(id: $id) { inventoryLevel(locationId: $loc) { quantities(names: ["available"]) { name quantity } } }
+            }
+          `, { id: itemId, loc: workflow.pickup_location_id });
+          const available = Number(data?.inventoryItem?.inventoryLevel?.quantities?.find(q => q.name === "available")?.quantity ?? 0);
+          if (available < Number(line.quantity)) shortages.push({ title: line.title, needed: line.quantity, available });
+        }
+        extra.stockCheck = alreadyCommittedHere ? "already_committed_at_branch" : "verified_available";
+        if (shortages.length) {
+          return json({ success: false, error: "Not enough stock at this branch. Transfer stock or choose another branch.", code: "insufficient_stock", shortages }, 409);
+        }
+        fields.stock_status = "available";
+        fields.stock_checked_by_employee_id = auth.employee.id;
+        fields.stock_checked_at = nowIso();
+        fields.pickup_ready_at = nowIso();
+        message = "Stock confirmed and reserved at the branch. The order is ready for pickup.";
         if ((await getSetting(env.DB, shop, "sync.pickup.mode")) === "live") {
+          // 2) Commit the inventory at this branch: assign the fulfillment order to it.
           try {
             const fos = await fetchFulfillmentOrders(env, shop, orderId);
             for (const fo of fos.filter(f => ["OPEN", "SCHEDULED"].includes(f.status))) {
-              if (fo.assignedLocation?.location?.id === locationId) continue;
+              if (fo.assignedLocation?.location?.id === workflow.pickup_location_id) continue;
               const res = await shopifyGraphQL(env, shop, `#graphql
                 mutation AlreyadaFoMove($id: ID!, $newLocationId: ID!) {
                   fulfillmentOrderMove(id: $id, newLocationId: $newLocationId) {
                     movedFulfillmentOrder { id } userErrors { field message }
                   }
                 }
-              `, { id: fo.id, newLocationId: locationId });
+              `, { id: fo.id, newLocationId: workflow.pickup_location_id });
               const errs = userErrorsOf(res?.fulfillmentOrderMove);
               if (errs.length) throw new Error(errs.join("; "));
             }
-            extra.reservation = "moved";
+            extra.reservation = "committed";
           } catch (error) {
-            extra.reservation = "failed";
-            extra.reservationError = String(error?.message || error);
+            return json({ success: false, error: `Shopify could not reserve the stock at this branch: ${String(error?.message || error)}`, code: "reservation_failed" }, 409);
           }
-        } else {
-          extra.reservation = "preview";
-        }
-        break;
-      }
-      case "mark_ready": {
-        if (!branchAllowed(auth, perms, workflow.pickup_location_id)) return forbidden("This order belongs to another branch");
-        fields.pickup_ready_at = nowIso();
-        message = "Marked ready for pickup";
-        if ((await getSetting(env.DB, shop, "sync.pickup.mode")) === "live") {
+          // 3) Ready-for-pickup notice (Shopify sends it for local-pickup orders).
           try {
             const fos = await fetchFulfillmentOrders(env, shop, orderId);
             const pickupFos = fos.filter(f => f.deliveryMethod?.methodType === "PICK_UP" && ["OPEN", "IN_PROGRESS"].includes(f.status));
@@ -874,8 +984,9 @@ export function createEngine(deps) {
             extra.notice = `Shopify could not mark the order ready: ${String(error?.message || error)}. Call the customer.`;
           }
         } else {
+          extra.reservation = "preview";
           extra.customerNotified = "preview";
-          extra.notice = "Preview mode: no Shopify message was sent. Call the customer.";
+          extra.notice = "Preview mode: stock was verified but not reserved in Shopify, and no message was sent. Call the customer.";
         }
         break;
       }
@@ -936,7 +1047,16 @@ export function createEngine(deps) {
       case "cancel_booking": {
         const booking = await loadBooking(env.DB, shop, orderId);
         await cancelActiveBooking(env, auth, booking, reason);
+        nextStatus = TYPE_START[workflow.fulfillment_type];
+        fields.stage = "awaiting_shipping_method";
         message = "Booking cancelled and capacity released";
+        break;
+      }
+      case "assign_shipday": {
+        if (workflow.shipday_action === "add" && !workflow.shipday_action_done_at) {
+          return json({ success: false, error: "This order may be missing in Shipday. Add it in Shipday and confirm that first.", code: "shipday_pending" }, 409);
+        }
+        message = "Assigned to a driver in Shipday";
         break;
       }
       case "set_window": {
@@ -997,7 +1117,10 @@ export function createEngine(deps) {
     // Pickup completion in Shopify (preview or live), retry-safe.
     if (action === "handover") {
       const mode = (await getSetting(env.DB, shop, "sync.pickup.mode")) === "live" ? "live" : "preview";
-      const job = await upsertJob(env.DB, shop, orderId, "shopify_fulfillment", { locationId: workflow.pickup_location_id, notifyCustomer: false }, mode);
+      // Collection notice only when enabled AND only for Shopify local-pickup
+      // fulfillment orders (checked again when the job runs); never a shipping email.
+      const notifyOnCollect = (await getSetting(env.DB, shop, "pickup.notify_on_collect")) === true;
+      const job = await upsertJob(env.DB, shop, orderId, "shopify_fulfillment", { locationId: workflow.pickup_location_id, notifyOnCollect }, mode);
       extra.fulfillment = await processJob(env, job);
     }
 
@@ -1053,7 +1176,12 @@ export function createEngine(deps) {
     return Array.from(routes.values());
   }
 
+  // One shared calculation for every calendar view: configured active slots for
+  // the date's weekday, capacity (override or route default) minus non-cancelled
+  // bookings (the same rule the database triggers enforce).
   function expandDates(routes, counts, fromDate, days) {
+    const today = cairoDate();
+    const now = cairoTime();
     return routes.map(route => {
       const dates = [];
       for (let i = 0; i < days; i++) {
@@ -1061,7 +1189,10 @@ export function createEngine(deps) {
         const weekday = weekdayOf(date);
         const slots = route.slots.filter(s => s.weekday === weekday).map(s => {
           const booked = counts.get(`${route.id}|${s.id}|${date}`) || 0;
-          return { slotId: s.id, start: s.start_time, end: s.end_time, capacity: s.capacity, booked, remaining: Math.max(0, s.capacity - booked) };
+          const remaining = Math.max(0, s.capacity - booked);
+          const started = date < today || (date === today && s.start_time <= now);
+          const status = started ? "started" : remaining <= 0 ? "full" : "available";
+          return { slotId: s.id, start: s.start_time, end: s.end_time, capacity: s.capacity, booked, remaining, status };
         });
         if (slots.length) dates.push({ date, weekday, slots });
       }
@@ -1103,6 +1234,11 @@ export function createEngine(deps) {
     let areaId = Number(url.searchParams.get("areaId") || 0) || null;
     let match = { governorate: null, areas: [], matched: [] };
     if (ORDER_GID.test(orderId)) {
+      // Sales only get the calendar after the warehouse confirmed stock.
+      const workflow = await loadWorkflowRow(env.DB, shop, orderId);
+      if (workflow?.stock_status !== "available") {
+        return json({ success: false, error: "The warehouse must confirm stock before the delivery calendar opens", code: "stock_not_confirmed" }, 409);
+      }
       const order = await fetchOrder(env, shop, orderId);
       match = await matchAreas(env.DB, order);
       if (!areaId && match.matched.length === 1) areaId = Number(match.matched[0].id);
@@ -1116,7 +1252,7 @@ export function createEngine(deps) {
     const from = cairoDate();
     const routes = await routeSchedules(env.DB, shop, routeIds);
     const counts = await slotCounts(env.DB, routeIds, from, addDays(from, days));
-    return json({ success: true, needsArea: false, governorate: match.governorate, areas: match.areas, matched: match.matched, area, routes: expandDates(routes, counts, from, days) });
+    return json({ success: true, needsArea: false, from, days, governorate: match.governorate, areas: match.areas, matched: match.matched, area, routes: expandDates(routes, counts, from, days) });
   }
 
   async function handleBook(env, auth, workflow, body) {
@@ -1126,17 +1262,24 @@ export function createEngine(deps) {
     const slotId = Number(body.slotId);
     const date = String(body.date || "");
     const today = cairoDate();
+    if (workflow.stock_status !== "available") {
+      return json({ success: false, error: "The warehouse must confirm stock before a delivery date can be booked", code: "stock_not_confirmed" }, 409);
+    }
     if (!Number.isInteger(areaId) || !Number.isInteger(slotId)) return json({ success: false, error: "Choose an area and a time slot" }, 400);
     if (!validIsoDate(date) || date < today || date > addDays(today, 60)) return json({ success: false, error: "Choose a date from today up to 60 days ahead" }, 400);
 
     const slot = await env.DB.prepare(`
-      SELECT s.id, s.route_id, d.weekday, r.code FROM delivery_route_slots s
+      SELECT s.id, s.route_id, s.start_time, d.weekday, r.code FROM delivery_route_slots s
       JOIN delivery_route_days d ON d.id = s.route_day_id
       JOIN delivery_routes r ON r.id = s.route_id
       WHERE s.id = ? AND r.shop_domain = ?
     `).bind(slotId, shop).first();
     if (!slot) return json({ success: false, error: "Time slot not found" }, 404);
     if (Number(slot.weekday) !== weekdayOf(date)) return json({ success: false, error: "This slot does not run on the chosen date" }, 400);
+    if (date === today && String(slot.start_time || "") <= cairoTime()) {
+      return json({ success: false, error: "This slot has already started today. Choose a later slot." }, 400);
+    }
+    const bookingType = workflow.fulfillment_type; // gdl | express (shared capacity, distinguishable rows)
 
     const order = await fetchOrder(env, shop, orderId);
     const address = order?.shippingAddress || {};
@@ -1151,18 +1294,18 @@ export function createEngine(deps) {
         await env.DB.prepare(`
           UPDATE delivery_bookings
           SET route_id = ?, route_slot_id = ?, area_id = ?, delivery_date = ?, status = 'scheduled',
-              customer_name = ?, customer_phone = ?, address_snapshot = ?,
+              customer_name = ?, customer_phone = ?, address_snapshot = ?, booking_type = ?,
               confirmed_by_employee_id = ?, confirmed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
-        `).bind(slot.route_id, slotId, areaId, date, address.name || null, address.phone || order?.phone || null, snapshot, auth.employee.id, existing.id).run();
+        `).bind(slot.route_id, slotId, areaId, date, address.name || null, address.phone || order?.phone || null, snapshot, bookingType, auth.employee.id, existing.id).run();
       } else {
         await env.DB.prepare(`
           INSERT INTO delivery_bookings
             (shop_domain, shopify_order_id, route_id, route_slot_id, area_id, delivery_date,
-             customer_name, customer_phone, address_snapshot, status,
+             customer_name, customer_phone, address_snapshot, status, booking_type,
              confirmed_by_employee_id, confirmed_at, created_by_employee_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, CURRENT_TIMESTAMP, ?)
-        `).bind(shop, orderId, slot.route_id, slotId, areaId, date, address.name || null, address.phone || order?.phone || null, snapshot, auth.employee.id, auth.employee.id).run();
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, CURRENT_TIMESTAMP, ?)
+        `).bind(shop, orderId, slot.route_id, slotId, areaId, date, address.name || null, address.phone || order?.phone || null, snapshot, bookingType, auth.employee.id, auth.employee.id).run();
       }
     } catch (error) {
       const message = String(error?.message || error);
@@ -1178,17 +1321,38 @@ export function createEngine(deps) {
       existing ? JSON.stringify({ date: existing.delivery_date, slot: existing.route_slot_id, status: existing.status }) : null,
       JSON.stringify({ date, slot: slotId, route: slot.code })).run();
 
-    const ok = await updateWorkflow(env.DB, workflow, {
-      fulfillment_status: "gdl_booked",
+    // Booking the customer's chosen slot is the customer's confirmation: record it
+    // as a confirmed contact (Phase 2 history) unless already confirmed.
+    const confirmsContact = workflow.contact_status !== "customer_confirmed";
+    const fields = {
+      fulfillment_status: bookingType === "express" ? "express_scheduled" : "gdl_booked",
       fulfillment_updated_by_employee_id: auth.employee.id,
       fulfillment_updated_at: nowIso(),
-    });
+      stage: "in_fulfillment",
+    };
+    if (confirmsContact) {
+      Object.assign(fields, {
+        contact_status: "customer_confirmed",
+        contact_notes: cleanText(body.notes, 2000),
+        contact_attempts: Number(workflow.contact_attempts || 0) + 1,
+        last_contacted_by_employee_id: auth.employee.id,
+        last_contacted_at: nowIso(),
+        callback_at: null,
+      });
+    }
+    const ok = await updateWorkflow(env.DB, workflow, fields);
     if (!ok) return conflict();
+    if (confirmsContact) {
+      await env.DB.prepare(`
+        INSERT INTO sales_contact_logs (shop_domain, shopify_order_id, employee_id, outcome, notes, stage_before, stage_after)
+        VALUES (?, ?, ?, 'customer_confirmed', ?, ?, 'in_fulfillment')
+      `).bind(shop, orderId, auth.employee.id, cleanText(body.notes, 2000), workflow.stage).run();
+    }
     await logActivity(env.DB, {
       shop, actorId: auth.employee.id, action: isReschedule ? "fulfillment.reschedule" : "fulfillment.book",
       entityType: "shopify_order", entityId: orderId,
       before: existing ? { date: existing.delivery_date, route: existing.route_code } : null,
-      after: { date, route: slot.code, slot: slotId, area: areaId },
+      after: { date, route: slot.code, slot: slotId, area: areaId, type: bookingType },
     });
     const sync = await syncTags(env, shop, orderId);
     return json({ success: true, message: isReschedule ? "Delivery rescheduled" : "Delivery booked", workflow: await loadSalesWorkflow(env.DB, shop, orderId), booking, sync });
@@ -1220,7 +1384,7 @@ export function createEngine(deps) {
     if (status) { where += " AND b.status = ?"; params.push(status); }
     else where += " AND b.status <> 'cancelled'";
     const rows = await env.DB.prepare(`
-      SELECT b.id, b.shopify_order_id, b.delivery_date, b.status, b.customer_name, b.address_snapshot,
+      SELECT b.id, b.shopify_order_id, b.delivery_date, b.status, b.booking_type, b.customer_name, b.address_snapshot,
              r.code AS route_code, s.start_time, s.end_time, a.name_ar AS area_name_ar,
              w.order_name, w.fulfillment_status
       FROM delivery_bookings b
@@ -1360,40 +1524,55 @@ export function createEngine(deps) {
     const now = nowIso();
     const base = `
       SELECT w.shopify_order_id, w.order_name, w.stage, w.contact_status, w.callback_at, w.fulfillment_type,
-             w.fulfillment_status, w.scheduled_date, w.scheduled_window, w.pickup_location_id, w.shipday_action,
-             w.shipday_action_done_at, w.updated_at, oa.assigned_employee_id, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS owner_name
+             w.fulfillment_status, w.stock_status, w.pickup_location_id, w.shipday_action,
+             w.shipday_action_done_at, w.updated_at, oa.assigned_employee_id,
+             COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS owner_name,
+             b.delivery_date, s.start_time AS slot_start, s.end_time AS slot_end, r.code AS route_code,
+             bs.location_name AS branch_name
       FROM sales_order_workflows w
       LEFT JOIN order_assignments oa ON oa.shop_domain = w.shop_domain AND oa.shopify_order_id = w.shopify_order_id
       LEFT JOIN employees e ON e.id = oa.assigned_employee_id
+      LEFT JOIN delivery_bookings b ON b.shop_domain = w.shop_domain AND b.shopify_order_id = w.shopify_order_id AND b.status <> 'cancelled'
+      LEFT JOIN delivery_route_slots s ON s.id = b.route_slot_id
+      LEFT JOIN delivery_routes r ON r.id = b.route_id
+      LEFT JOIN branch_settings bs ON bs.shop_domain = w.shop_domain AND bs.location_id = w.pickup_location_id
       WHERE w.shop_domain = ?`;
     const sections = [];
+    const today = cairoDate();
+    const isSupervisor = perms.has("orders.reassign");
 
+    // Warehouse: new Shopify orders (GDL/Express) waiting for stock confirmation.
+    // These may not have a workflow row yet, so they come from Shopify.
+    if (perms.has("orders.inventory_update") || isSupervisor) {
+      sections.push({ key: "warehouse_stock", items: await awaitingWarehouse(env, shop) });
+    }
     if (perms.has("orders.sales_update") && perms.has("orders.claim")) {
+      sections.push({ key: "sales_date", items: await queue(env.DB, `${base} AND oa.assigned_employee_id = ? AND w.stock_status = 'available' AND w.fulfillment_status IN ('gdl_booking_pending','express_pending') AND w.stage NOT IN ('awaiting_callback','cancelled','completed') ORDER BY w.updated_at`, [shop, me]) });
       sections.push({ key: "sales_callbacks", items: await queue(env.DB, `${base} AND oa.assigned_employee_id = ? AND w.stage = 'awaiting_callback' ORDER BY w.callback_at IS NULL, w.callback_at`, [shop, me]) });
-      sections.push({ key: "sales_active", items: await queue(env.DB, `${base} AND oa.assigned_employee_id = ? AND w.stage IN ('stock_check','ready_to_contact','needs_modification','awaiting_shipping_method') ORDER BY w.updated_at`, [shop, me]) });
-      sections.push({ key: "sales_booking", items: await queue(env.DB, `${base} AND oa.assigned_employee_id = ? AND w.fulfillment_status IN ('gdl_booking_pending','pickup_branch_pending','bosta_address_pending') ORDER BY w.updated_at`, [shop, me]) });
+      sections.push({ key: "sales_unclaimed", items: await queue(env.DB, `${base} AND oa.assigned_employee_id IS NULL AND w.stock_status = 'available' AND w.fulfillment_status IN ('gdl_booking_pending','express_pending') AND w.stage NOT IN ('cancelled','completed') ORDER BY w.updated_at`, [shop]) });
+      sections.push({ key: "sales_branch", items: await queue(env.DB, `${base} AND (oa.assigned_employee_id = ? OR oa.assigned_employee_id IS NULL) AND w.fulfillment_status = 'pickup_branch_pending' AND w.stage <> 'cancelled' ORDER BY w.updated_at`, [shop, me]) });
+    }
+    if (perms.has("pickup.manage") || perms.has("orders.inventory_update")) {
+      const scoped = !isCentralStaff(perms);
+      const where = scoped ? " AND w.pickup_location_id = ?" : "";
+      const params = scoped ? [shop, auth.employee.branch_location_id || ""] : [shop];
+      sections.push({ key: "branch_confirm", items: await queue(env.DB, `${base} AND w.fulfillment_status = 'pickup_preparing'${where} ORDER BY w.updated_at`, params) });
+      if (perms.has("pickup.manage")) {
+        sections.push({ key: "branch_ready", items: await queue(env.DB, `${base} AND w.fulfillment_status = 'pickup_ready'${where} ORDER BY w.updated_at`, params) });
+      }
     }
     if (perms.has("dispatch.manage")) {
-      sections.push({ key: "shipping_vip", items: await queue(env.DB, `${base} AND w.fulfillment_type = 'vip_express' AND w.stage = 'in_fulfillment' ORDER BY w.scheduled_date IS NULL DESC, w.scheduled_date`, [shop]) });
-      sections.push({ key: "shipping_express", items: await queue(env.DB, `${base} AND w.fulfillment_type = 'express' AND w.stage = 'in_fulfillment' ORDER BY w.scheduled_date IS NULL DESC, w.scheduled_date`, [shop]) });
-      sections.push({ key: "shipping_shipday", items: await queue(env.DB, `${base} AND w.shipday_action IS NOT NULL AND w.shipday_action_done_at IS NULL AND w.stage <> 'cancelled' ORDER BY w.updated_at`, [shop]) });
-      sections.push({ key: "shipping_gdl_today", items: await queue(env.DB, `${base} AND w.fulfillment_type = 'gdl' AND w.fulfillment_status = 'gdl_booked' AND w.shopify_order_id IN (SELECT shopify_order_id FROM delivery_bookings WHERE shop_domain = ? AND status <> 'cancelled' AND delivery_date BETWEEN ? AND ?) ORDER BY w.updated_at`, [shop, shop, cairoDate(), addDays(cairoDate(), 1)]) });
+      sections.push({ key: "shipping_express_review", items: await queue(env.DB, `${base} AND w.fulfillment_status = 'express_scheduled' ORDER BY b.delivery_date, s.start_time`, [shop]) });
+      sections.push({ key: "shipping_shipday", items: await queue(env.DB, `${base} AND w.shipday_action IS NOT NULL AND w.shipday_action_done_at IS NULL AND w.stage NOT IN ('cancelled','completed') ORDER BY w.updated_at`, [shop]) });
+      sections.push({ key: "shipping_out", items: await queue(env.DB, `${base} AND w.fulfillment_status IN ('gdl_booked','express_ready') AND b.delivery_date BETWEEN ? AND ? ORDER BY b.delivery_date, s.start_time`, [shop, today, addDays(today, 1)]) });
     }
-    if (perms.has("orders.inventory_update")) {
-      sections.push({ key: "warehouse_pack", items: await queue(env.DB, `${base} AND (w.fulfillment_status = 'bosta_ready_to_ship' OR w.fulfillment_status IN ('express_scheduled','vip_scheduled')) ORDER BY w.fulfillment_type = 'vip_express' DESC, w.updated_at`, [shop]) });
+    if (perms.has("dispatch.manage") || isSupervisor) {
+      // Delayed = the booked delivery date has passed without a recorded outcome.
+      sections.push({ key: "delayed", items: await queue(env.DB, `${base} AND w.fulfillment_status IN ('gdl_booked','express_scheduled','express_ready') AND b.delivery_date < ? ORDER BY b.delivery_date`, [shop, today]) });
     }
-    if (perms.has("pickup.manage")) {
-      const scoped = !perms.has("orders.reassign");
-      const branchId = auth.employee.branch_location_id || "";
-      const where = scoped ? " AND w.pickup_location_id = ?" : "";
-      const params = scoped ? [shop, branchId] : [shop];
-      sections.push({ key: "branch_prepare", items: await queue(env.DB, `${base} AND w.fulfillment_status = 'pickup_preparing'${where} ORDER BY w.updated_at`, params) });
-      sections.push({ key: "branch_ready", items: await queue(env.DB, `${base} AND w.fulfillment_status = 'pickup_ready'${where} ORDER BY w.updated_at`, params) });
-    }
-    if (perms.has("orders.reassign")) {
+    if (isSupervisor) {
       sections.push({ key: "supervisor_overdue", items: await queue(env.DB, `${base} AND w.stage = 'awaiting_callback' AND w.callback_at IS NOT NULL AND w.callback_at < ? ORDER BY w.callback_at`, [shop, now]) });
-      sections.push({ key: "supervisor_type", items: await queue(env.DB, `${base} AND w.stage = 'awaiting_shipping_method' ORDER BY w.updated_at`, [shop]) });
-      sections.push({ key: "supervisor_failed", items: await queue(env.DB, `${base} AND w.fulfillment_status IN ('gdl_failed','express_failed','vip_failed','bosta_returned') ORDER BY w.updated_at DESC`, [shop]) });
+      sections.push({ key: "supervisor_failed", items: await queue(env.DB, `${base} AND w.fulfillment_status IN ('gdl_failed','express_failed') ORDER BY w.updated_at DESC`, [shop]) });
       const workload = await env.DB.prepare(`
         SELECT e.id, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS display_name, r.code AS role_code, COUNT(w.id) AS open_orders
         FROM employees e JOIN roles r ON r.id = e.role_id
@@ -1410,8 +1589,51 @@ export function createEngine(deps) {
       `).bind(shop).all();
       sections.push({ key: "sync_health", rows: sync.results || [] });
     }
+    const counts = Object.fromEntries(sections.filter(s => s.items).map(s => [s.key, s.items.length]));
     // Hide empty item sections except summary rows.
-    return json({ success: true, sections: sections.filter(s => s.rows || (s.items && s.items.length)), roleSections: sections.map(s => s.key), now });
+    return json({ success: true, sections: sections.filter(s => s.rows || (s.items && s.items.length)), roleSections: sections.map(s => s.key), counts, now });
+  }
+
+  // Open, unfulfilled Shopify orders whose stock the warehouse has not confirmed yet
+  // (Local GDL / Express / not yet typed). POS orders are confirmed at the branch.
+  async function awaitingWarehouse(env, shop) {
+    let orders = [];
+    try {
+      const data = await shopifyGraphQL(env, shop, `#graphql
+        query AlreyadaAwaitingStock($q: String!) {
+          orders(first: 50, sortKey: CREATED_AT, reverse: true, query: $q) {
+            nodes { id name createdAt shippingLines(first: 1) { nodes { title code source } } }
+          }
+        }
+      `, { q: "status:open fulfillment_status:unshipped" });
+      orders = data?.orders?.nodes || [];
+    } catch (error) {
+      console.error("Warehouse queue unavailable", String(error?.message || error).slice(0, 120));
+      return [];
+    }
+    if (!orders.length) return [];
+    const ids = orders.map(o => o.id);
+    const rows = await env.DB.prepare(`
+      SELECT shopify_order_id, stock_status, stage, fulfillment_type FROM sales_order_workflows
+      WHERE shop_domain = ? AND shopify_order_id IN (${ids.map(() => "?").join(",")})
+    `).bind(shop, ...ids).all();
+    const byId = new Map((rows.results || []).map(r => [r.shopify_order_id, r]));
+    const mappings = await env.DB.prepare(`SELECT rate_key, fulfillment_type FROM shipping_rate_mappings WHERE shop_domain = ?`).bind(shop).all();
+    const typeByRate = new Map((mappings.results || []).map(m => [m.rate_key, m.fulfillment_type]));
+    const items = [];
+    for (const order of orders) {
+      const w = byId.get(order.id);
+      const suggested = typeByRate.get(rateKeyOf(order.shippingLines?.nodes?.[0])) || null;
+      const type = w?.fulfillment_type || suggested;
+      if (w && (w.stock_status === "available" || ["cancelled", "completed"].includes(w.stage))) continue;
+      if (type === "pickup" || type === "bosta" || type === "vip_express") continue;
+      items.push({
+        shopify_order_id: order.id, order_name: order.name, stage: w?.stage || null,
+        stock_status: w?.stock_status || "pending", fulfillment_type: type, suggested_type: suggested,
+        updated_at: order.createdAt,
+      });
+    }
+    return items;
   }
 
   // ---------------------------------------------------------------------------
@@ -1423,6 +1645,7 @@ export function createEngine(deps) {
     "sync.note.mode": v => ["preview", "live"].includes(v),
     "sync.pickup.mode": v => ["preview", "live"].includes(v),
     "shipday.import_categories": v => Array.isArray(v) && v.every(x => typeof x === "string" && x.length < 30),
+    "pickup.notify_on_collect": v => typeof v === "boolean",
   };
 
   async function handleSettingsGet(env, auth, perms) {
@@ -1547,7 +1770,7 @@ export function createEngine(deps) {
     if (!perms.has("integrations.manage")) return forbidden();
     const shop = auth.employee.shop_domain;
     const type = body.fulfillmentType == null || body.fulfillmentType === "" ? null : String(body.fulfillmentType);
-    if (type !== null && !FULFILLMENT_TYPES.includes(type)) return json({ success: false, error: "Unknown fulfillment type" }, 400);
+    if (type !== null && !ACTIVE_TYPES.includes(type)) return json({ success: false, error: "Map rates only to POS Branch Pickup, Local GDL or Express" }, 400);
     const res = await env.DB.prepare(`
       UPDATE shipping_rate_mappings SET fulfillment_type = ?, updated_by_employee_id = ?, updated_at = CURRENT_TIMESTAMP
       WHERE shop_domain = ? AND rate_key = ?
@@ -1625,16 +1848,19 @@ export function createEngine(deps) {
   // D1-driven order views for the Orders page.
   const VIEWS = {
     mine: { where: "oa.assigned_employee_id = ? AND w.stage NOT IN ('completed','cancelled')", me: true },
-    stock: { where: "w.stage = 'stock_check'" },
-    contact: { where: "w.stage IN ('ready_to_contact','needs_modification')" },
+    stock: { where: "w.stock_status <> 'available' AND w.stage NOT IN ('completed','cancelled') AND COALESCE(w.fulfillment_type, '') <> 'pickup'" },
+    date: { where: "w.stock_status = 'available' AND w.fulfillment_status IN ('gdl_booking_pending','express_pending') AND w.stage NOT IN ('completed','cancelled')" },
     callbacks: { where: "w.stage = 'awaiting_callback'", order: "w.callback_at IS NULL, w.callback_at" },
+    pickup: { where: "w.fulfillment_type = 'pickup' AND w.stage NOT IN ('completed','cancelled')" },
+    gdl: { where: "w.fulfillment_type = 'gdl' AND w.stage NOT IN ('completed','cancelled')" },
+    express: { where: "w.fulfillment_type = 'express' AND w.stage NOT IN ('completed','cancelled')" },
+    dispatch: { where: "w.fulfillment_status IN ('gdl_booked','express_scheduled','express_ready')" },
+    shipday: { where: "w.shipday_action IS NOT NULL AND w.shipday_action_done_at IS NULL AND w.stage NOT IN ('cancelled','completed')" },
+    // Isolated legacy flows (not selectable for new orders)
+    contact: { where: "w.stage IN ('ready_to_contact','needs_modification')" },
     fulfillment: { where: "w.stage = 'awaiting_shipping_method'" },
-    pickup: { where: "w.fulfillment_type = 'pickup' AND w.stage = 'in_fulfillment'" },
     bosta: { where: "w.fulfillment_type = 'bosta' AND w.stage = 'in_fulfillment'" },
-    gdl: { where: "w.fulfillment_type = 'gdl' AND w.stage = 'in_fulfillment'" },
-    express: { where: "w.fulfillment_type = 'express' AND w.stage = 'in_fulfillment'" },
     vip: { where: "w.fulfillment_type = 'vip_express' AND w.stage = 'in_fulfillment'" },
-    shipday: { where: "w.shipday_action IS NOT NULL AND w.shipday_action_done_at IS NULL AND w.stage <> 'cancelled'" },
     completed: { where: "w.stage = 'completed'" },
     cancelled: { where: "w.stage = 'cancelled'" },
   };
@@ -1709,7 +1935,37 @@ export function createEngine(deps) {
     return json({ success: false, error: "Route not found" }, 404);
   }
 
-  return { handle, runScheduled, viewOrderIds, workflowSummaries, syncTags, permissionSet };
+  // After the warehouse confirms stock, apply the fulfillment type the customer
+  // chose at checkout (via the admin rate mapping) if none is set yet.
+  async function applyCheckoutType(env, shop, orderId, employeeId) {
+    const workflow = await loadWorkflowRow(env.DB, shop, orderId);
+    if (!workflow || workflow.fulfillment_type) return null;
+    const order = await fetchOrder(env, shop, orderId);
+    const suggested = await suggestedTypeFor(env.DB, shop, order);
+    if (!ACTIVE_TYPES.includes(suggested)) return null;
+    const checkoutCategory = order?.shippingLines?.nodes?.[0]?.deliveryCategory || null;
+    const shipdayAction = shipdayActionFor(suggested, checkoutCategory, await getSetting(env.DB, shop, "shipday.import_categories") || []);
+    const ok = await updateWorkflow(env.DB, workflow, {
+      order_name: order?.name || workflow.order_name,
+      fulfillment_type: suggested,
+      fulfillment_type_source: "checkout",
+      fulfillment_status: TYPE_START[suggested],
+      fulfillment_updated_by_employee_id: employeeId,
+      fulfillment_updated_at: nowIso(),
+      stage: suggested === "pickup" ? "in_fulfillment" : workflow.stage,
+      shipday_action: shipdayAction,
+      shipday_action_reason: shipdayAction ? `checkout category ${checkoutCategory || "unknown"}` : null,
+    });
+    if (!ok) return null;
+    await logActivity(env.DB, {
+      shop, actorId: employeeId, action: "fulfillment.type_set", entityType: "shopify_order", entityId: orderId,
+      after: { type: suggested, status: TYPE_START[suggested] }, metadata: { source: "checkout" },
+    });
+    await syncTags(env, shop, orderId);
+    return suggested;
+  }
+
+  return { handle, runScheduled, viewOrderIds, workflowSummaries, syncTags, permissionSet, applyCheckoutType };
 }
 
 export const ENGINE_PATHS = new Set([
