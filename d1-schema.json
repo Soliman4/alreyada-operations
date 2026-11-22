@@ -1,0 +1,48 @@
+[
+  {
+    "results": [
+      {
+        "name": "_cf_KV",
+        "sql": "CREATE TABLE _cf_KV (\n        key TEXT PRIMARY KEY,\n        value BLOB\n      ) WITHOUT ROWID"
+      },
+      {
+        "name": "delivery_days",
+        "sql": "CREATE TABLE delivery_days (\r\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\r\n    governorate_id INTEGER NOT NULL,\r\n    weekday INTEGER NOT NULL CHECK(weekday BETWEEN 0 AND 6),\r\n    enabled INTEGER NOT NULL DEFAULT 1,\r\n    FOREIGN KEY (governorate_id)\r\n        REFERENCES governorates(id) ON DELETE CASCADE,\r\n    UNIQUE(governorate_id, weekday)\r\n)"
+      },
+      {
+        "name": "delivery_slots",
+        "sql": "CREATE TABLE delivery_slots (\r\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\r\n    delivery_day_id INTEGER NOT NULL,\r\n    start_time TEXT NOT NULL,\r\n    end_time TEXT NOT NULL,\r\n    active INTEGER NOT NULL DEFAULT 1, capacity INTEGER NOT NULL DEFAULT 4,\r\n    FOREIGN KEY (delivery_day_id)\r\n        REFERENCES delivery_days(id) ON DELETE CASCADE,\r\n    UNIQUE(delivery_day_id, start_time, end_time),\r\n    CHECK(start_time < end_time)\r\n)"
+      },
+      {
+        "name": "governorate_aliases",
+        "sql": "CREATE TABLE governorate_aliases (\r\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\r\n    governorate_id INTEGER NOT NULL,\r\n    alias TEXT NOT NULL COLLATE NOCASE UNIQUE,\r\n    FOREIGN KEY (governorate_id)\r\n        REFERENCES governorates(id) ON DELETE CASCADE\r\n)"
+      },
+      {
+        "name": "governorates",
+        "sql": "CREATE TABLE governorates (\r\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\r\n    code TEXT NOT NULL UNIQUE,\r\n    name_ar TEXT NOT NULL,\r\n    name_en TEXT NOT NULL,\r\n    active INTEGER NOT NULL DEFAULT 1,\r\n    created_at TEXT DEFAULT CURRENT_TIMESTAMP,\r\n    updated_at TEXT DEFAULT CURRENT_TIMESTAMP\r\n)"
+      },
+      {
+        "name": "sqlite_sequence",
+        "sql": "CREATE TABLE sqlite_sequence(name,seq)"
+      }
+    ],
+    "success": true,
+    "meta": {
+      "served_by": "v3-prod",
+      "served_by_region": "WEUR",
+      "served_by_colo": "CDG",
+      "served_by_primary": true,
+      "timings": {
+        "sql_duration_ms": 0.5786
+      },
+      "duration": 0.5786,
+      "changes": 0,
+      "last_row_id": 0,
+      "changed_db": false,
+      "size_after": 49152,
+      "rows_read": 16,
+      "rows_written": 0,
+      "total_attempts": 1
+    }
+  }
+]

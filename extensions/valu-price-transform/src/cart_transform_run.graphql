@@ -1,0 +1,37 @@
+query CartTransformRunInput {
+  cart {
+    attribute(key: "valu_selected") {
+      value
+    }
+
+    lines {
+      id
+      quantity
+
+      cost {
+        amountPerQuantity {
+          amount
+          currencyCode
+        }
+
+        compareAtAmountPerQuantity {
+          amount
+          currencyCode
+        }
+      }
+
+      merchandise {
+        __typename
+
+        ... on ProductVariant {
+          id
+          title
+
+          inAnyCollection(
+            ids: ["gid://shopify/Collection/500185170150"]
+          )
+        }
+      }
+    }
+  }
+}

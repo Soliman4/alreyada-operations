@@ -1,0 +1,23 @@
+query CartValidationsGenerateRunInput {
+  cart {
+    valuSelected: attribute(key: "valu_selected") {
+      value
+    }
+
+    sixMonthsSelected: attribute(key: "six_months_selected") {
+      value
+    }
+
+    valuConfirmed: attribute(key: "valu_confirmed") {
+      value
+    }
+
+    sixMonthsConfirmed: attribute(key: "six_months_confirmed") {
+      value
+    }
+
+    lines {
+      quantity
+    }
+  }
+}

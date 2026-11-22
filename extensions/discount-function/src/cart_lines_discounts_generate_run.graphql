@@ -1,0 +1,26 @@
+query CartInput {
+  cart {
+    lines {
+      id
+      cost {
+        subtotalAmount {
+          amount
+        }
+      }
+      merchandise {
+        __typename
+        ... on ProductVariant {
+          product {
+            inAnyCollection(ids: ["gid://shopify/Collection/490137125093"])
+          }
+        }
+      }
+    }
+  }
+
+  discount {
+    discountClasses
+  }
+
+  triggeringDiscountCode
+}
