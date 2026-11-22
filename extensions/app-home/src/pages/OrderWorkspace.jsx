@@ -1,15 +1,17 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { useRoute } from 'preact-iso';
 import { api, post, orderGid, orderNumericId } from '../lib/api.js';
 import {
-  tr, ltr, formatDate, formatDay, formatMoney, typeLabel, typeLongLabel, statusLabel, statusTone, stageLabel,
-  CONTACT_OUTCOMES, FULFILLMENT_TYPES, outcomeLabel, outcomeTone, paymentLabel, paymentTone,
-  shopifyFulfillmentLabel, toDateTimeLocal, parseDate, nextStep, nextTone,
+  tr, ltr, formatDate, formatDay, formatMoney, typeLabel, typeLongLabel, statusLabel,
+  CONTACT_OUTCOMES, FULFILLMENT_TYPES, outcomeLabel, paymentLabel, paymentTone,
+  shopifyFulfillmentLabel, toDateTimeLocal, parseDate, nextStep, nextTone, confirmationLabel,
 } from '../lib/i18n.js';
 import {
-  Page, Card, Button, Badge, Alert, Field, Input, Textarea, Select, Steps, Skeleton, Modal, Confirm, Icon, toast, useAction,
+  Page, Card, Button, Badge, Alert, TextField, DateTimeField, Select, Steps, Skeleton, Modal, Confirm, Icon, toast, useAction,
+  Stack, Row, Spread, End, Columns, Panel, Muted, Strong, P, KeyValue, ChoiceCards, List,
 } from '../ui/kit.jsx';
 import DeliveryPicker from '../ui/DeliveryPicker.jsx';
+import { ConfirmationCard, CancelRiskCard, OpsBadges, journeySteps } from './ConfirmationPanel.jsx';
 
 const PAID = ['PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'];
 const CALENDAR = ['gdl', 'express'];
@@ -49,7 +51,7 @@ export default function OrderWorkspace() {
   if (!data) {
     return (
       <Page title={tr('الطلب', 'Order')} back="/orders">
-        {loadError ? <Alert tone="critical">{loadError}</Alert> : <Card><Skeleton lines={5} /></Card>}
+        {loadError ? <Alert tone="critical">{loadError}</Alert> : <Card><Skeleton /></Card>}
       </Page>
     );
   }
@@ -72,25 +74,25 @@ export default function OrderWorkspace() {
       title={`${tr('الطلب', 'Order')} ${ltr(order.name)}`}
       subtitle={`⁨${customer}⁩ · ${formatDate(order.createdAt)}`}
       back="/orders"
-      actions={<a className="ao-btn ao-btn--plain ao-hide-sm" href={`shopify://admin/orders/${orderNumericId(order.id)}`} target="_top"><Icon name="external" size={18} />{tr('في Shopify', 'In Shopify')}</a>}
+      actions={<s-button slot="secondary-actions" icon="external" href={`shopify://admin/orders/${orderNumericId(order.id)}`} target="_top">{tr('فتح في Shopify', 'Open in Shopify')}</s-button>}
     >
-      <div className="ao-stack" style={{ gap: '16px' }}>
-        <StatusStrip ctx={ctx} />
-        {action.error && <Alert tone="critical">{action.error}</Alert>}
-        <Problems ctx={ctx} />
-        <div className="ao-grid-2">
-          <div className="ao-stack" style={{ gap: '16px' }}>
-            <NextAction ctx={ctx} />
-            <Completed ctx={ctx} />
-          </div>
-          <div className="ao-stack" style={{ gap: '16px' }}>
-            <CustomerPanel order={order} />
-            <NotePanel ctx={ctx} />
-            <TagsPanel ctx={ctx} />
-            <TimelinePanel ctx={ctx} />
-          </div>
-        </div>
-      </div>
+      <StatusStrip ctx={ctx} />
+      {action.error && <Alert tone="critical">{action.error}</Alert>}
+      <Problems ctx={ctx} />
+      <Columns cols={2} min={760}>
+        <Stack>
+          <CancelRiskCard ctx={ctx} />
+          <ConfirmationCard ctx={ctx} />
+          <NextAction ctx={ctx} />
+          <Completed ctx={ctx} />
+        </Stack>
+        <Stack>
+          <CustomerPanel order={order} />
+          <NotePanel ctx={ctx} />
+          <TagsPanel ctx={ctx} />
+          <TimelinePanel ctx={ctx} />
+        </Stack>
+      </Columns>
     </Page>
   );
 }
@@ -124,29 +126,27 @@ function stepsFor(w, type) {
 function StatusStrip({ ctx }) {
   const { order, w, type, assignment, perms, isSupervisor, orderId, run, busy } = ctx;
   const [assignOpen, setAssignOpen] = useState(false);
-  const statusText = nextStep(w);
   return (
     <Card>
-      <div className="ao-stack">
-        <div className="ao-row ao-row--between">
-          <div className="ao-row">
-            <Badge tone="info" plain>{type ? typeLongLabel(type) : tr('طريقة التسليم غير محددة', 'Method not set')}</Badge>
-            <Badge tone={nextTone(w)}>{statusText}</Badge>
-            <Badge tone={paymentTone(order.displayFinancialStatus)}>{paymentLabel(order.displayFinancialStatus)}</Badge>
-            <span className="ao-hide-sm"><Badge plain>{shopifyFulfillmentLabel(order.displayFulfillmentStatus)}</Badge></span>
-          </div>
-          <div className="ao-row">
-            <Icon name="team" size={18} />
-            <span className="ao-small ao-muted">{tr('المسؤول', 'Owner')}:</span>
-            <span className="ao-strong ao-small">{assignment ? (assignment.isAssignedToMe ? tr('أنت', 'You') : assignment.employee_name) : tr('غير مستلم', 'Unclaimed')}</span>
-            {!assignment && perms.has('orders.claim') && (
-              <Button variant="primary" busy={busy === 'claim'} onClick={() => run('claim', () => post('/api/orders/claim', { orderId }), { success: tr('تم استلام الطلب', 'Order claimed') })}>{tr('استلام', 'Claim')}</Button>
-            )}
-            {isSupervisor && <Button variant="plain" onClick={() => setAssignOpen(true)}>{assignment ? tr('إعادة تعيين', 'Reassign') : tr('تعيين', 'Assign')}</Button>}
-          </div>
-        </div>
-        <Steps steps={stepsFor(w, type)} />
-      </div>
+      <Stack>
+        <Row>
+          <Badge tone="info">{type ? typeLongLabel(type) : tr('طريقة التسليم غير محددة', 'Method not set')}</Badge>
+          <Badge tone={nextTone(w)}>{nextStep(w)}</Badge>
+          <Badge tone={paymentTone(order.displayFinancialStatus)}>{paymentLabel(order.displayFinancialStatus)}</Badge>
+          <Badge>{shopifyFulfillmentLabel(order.displayFulfillmentStatus)}</Badge>
+          <OpsBadges ops={ctx.data.operations} />
+        </Row>
+        <Row>
+          <Icon name="team" />
+          <Muted>{tr('المسؤول', 'Owner')}:</Muted>
+          <Strong>{assignment ? (assignment.isAssignedToMe ? tr('أنت', 'You') : assignment.employee_name) : tr('غير مستلم', 'Unclaimed')}</Strong>
+          {!assignment && perms.has('orders.claim') && (
+            <Button variant="primary" busy={busy === 'claim'} onClick={() => run('claim', () => post('/api/orders/claim', { orderId }), { success: tr('تم استلام الطلب', 'Order claimed') })}>{tr('استلام', 'Claim')}</Button>
+          )}
+          {isSupervisor && <Button variant="plain" onClick={() => setAssignOpen(true)}>{assignment ? tr('إعادة تعيين', 'Reassign') : tr('تعيين', 'Assign')}</Button>}
+        </Row>
+        <Steps steps={type === 'pickup' ? stepsFor(w, type) : (journeySteps(ctx.data.operations) || stepsFor(w, type))} />
+      </Stack>
       {assignOpen && <AssignModal ctx={ctx} onClose={() => setAssignOpen(false)} />}
     </Card>
   );
@@ -158,15 +158,13 @@ function AssignModal({ ctx, onClose }) {
   useEffect(() => { api('/api/orders/assignees').then(r => setList(r.employees || [])).catch(() => {}); }, []);
   return (
     <Modal title={tr('تعيين لموظف مبيعات', 'Assign to a Sales employee')} onClose={onClose} actions={<>
-      <Button onClick={onClose}>{tr('رجوع', 'Back')}</Button>
-      <Button variant="primary" disabled={!value} busy={ctx.busy === 'assign'} onClick={async () => {
+      <Button slot="secondary-actions" onClick={onClose}>{tr('رجوع', 'Back')}</Button>
+      <Button slot="primary-action" variant="primary" disabled={!value} busy={ctx.busy === 'assign'} onClick={async () => {
         const r = await ctx.run('assign', () => post('/api/orders/assign', { orderId: ctx.orderId, employeeId: Number(value) }));
         if (!r?.error) onClose();
       }}>{tr('تعيين', 'Assign')}</Button>
     </>}>
-      <Field label={tr('الموظف', 'Employee')}>
-        <Select value={value} onChange={e => setValue(e.currentTarget.value)} options={[{ value: '', label: tr('اختر', 'Choose') }, ...list.map(e => ({ value: String(e.id), label: e.display_name }))]} />
-      </Field>
+      <Select label={tr('الموظف', 'Employee')} value={value} onValue={setValue} options={[{ value: '', label: tr('اختر', 'Choose') }, ...list.map(e => ({ value: String(e.id), label: e.display_name }))]} />
     </Modal>
   );
 }
@@ -190,7 +188,7 @@ function Problems({ ctx }) {
     if (s && ['failed', 'blocked', 'conflict'].includes(s.status)) issues.push(['critical', `${tr('مشكلة مزامنة Shopify', 'Shopify sync problem')}: ${label} — ${s.lastError || s.status}`]);
   }
   if (!issues.length) return null;
-  return <div className="ao-stack">{issues.map(([tone, text], i) => <Alert key={i} tone={tone}>{text}</Alert>)}</div>;
+  return <Stack gap="small-300">{issues.map(([tone, text], i) => <Alert key={i} tone={tone}>{text}</Alert>)}</Stack>;
 }
 
 // ---------------------------------------------------------------------------
@@ -221,48 +219,47 @@ function NextAction({ ctx }) {
     body = <Alert tone="info">{tr('طريقة تسليم قديمة معزولة. تواصل مع المشرف لتغييرها.', 'Isolated legacy method. Ask a supervisor to change it.')}</Alert>;
   }
   return (
-    <Card action className="ao-next">
-      <div className="ao-stack">
-        <div>
-          <div className="ao-eyebrow">{tr('الخطوة التالية', 'Next step')}</div>
-          <h2 style={{ margin: '4px 0 0', fontSize: '18px' }}>{title}</h2>
-        </div>
-        {body}
-      </div>
-    </Card>
+    <s-section heading={`${tr('الخطوة التالية', 'Next step')}: ${title}`}>
+      {body}
+    </s-section>
   );
 }
 
-function Waiting({ children }) {
-  return <Alert tone="info">{children}</Alert>;
+const Waiting = ({ children }) => <Alert tone="info">{children}</Alert>;
+
+// Product lines (title × quantity).
+function Items({ order }) {
+  return (
+    <Panel padding="none">
+      <List>
+        {(order.lineItems?.nodes || []).map((li, i) => (
+          <s-box key={i} paddingBlock="small-300" paddingInline="base"><Spread><s-text>{li.title}</s-text><Strong>× {li.quantity}</Strong></Spread></s-box>
+        ))}
+      </List>
+    </Panel>
+  );
 }
+
+const methodOptions = list => list.map(t => ({ value: t.value, label: tr(t.ar, t.en), hint: tr(t.hint_ar, t.hint_en) }));
 
 function MethodTask({ ctx }) {
   const { data, isSales, canWork, isWarehouse, isBranch, isSupervisor, orderId, run, busy } = ctx;
   const suggested = data.suggestedType;
   const [type, setType] = useState(suggested || '');
-  const allowed = canWork || isSupervisor || ((isWarehouse || isBranch) && true);
+  const allowed = canWork || isSupervisor || isWarehouse || isBranch;
   return (
-    <div className="ao-stack">
-      <p className="ao-muted" style={{ margin: 0 }}>
-        {suggested ? tr('اختار العميل عند الدفع:', 'Chosen by the customer at checkout:') : tr('لا يوجد ربط لسعر الشحن المختار. اختر مع العميل.', 'The checkout rate is not mapped. Choose with the customer.')}
-        {suggested && <> <span className="ao-strong">{typeLongLabel(suggested)}</span></>}
-      </p>
-      <div className="ao-choice-grid">
-        {FULFILLMENT_TYPES.map(t => (
-          <button key={t.value} type="button" className={`ao-choice ${type === t.value ? 'is-selected' : ''}`} onClick={() => setType(t.value)} disabled={!allowed}>
-            <span className="ao-strong">{tr(t.ar, t.en)}</span>
-            <small>{tr(t.hint_ar, t.hint_en)}</small>
-          </button>
-        ))}
-      </div>
+    <Stack>
+      <P subdued>
+        {suggested ? `${tr('اختار العميل عند الدفع:', 'Chosen by the customer at checkout:')} ${typeLongLabel(suggested)}` : tr('لا يوجد ربط لسعر الشحن المختار. اختر مع العميل.', 'The checkout rate is not mapped. Choose with the customer.')}
+      </P>
+      <ChoiceCards label={tr('طريقة التسليم', 'Fulfillment method')} value={type} onValue={setType} disabled={!allowed} options={methodOptions(FULFILLMENT_TYPES)} />
       {!allowed && <Waiting>{isSales ? tr('استلم الطلب أولاً للعمل عليه.', 'Claim the order to work on it.') : tr('دورك يسمح بالعرض فقط.', 'Your role can view only.')}</Waiting>}
-      <div className="ao-row ao-row--end">
+      <End>
         <Button variant="primary" disabled={!type || !allowed} busy={busy === 'type'} onClick={() => run('type', () => post('/api/orders/fulfillment/type', { orderId, type }))}>
           {tr('اعتماد طريقة التسليم', 'Use this method')}
         </Button>
-      </div>
-    </div>
+      </End>
+    </Stack>
   );
 }
 
@@ -274,24 +271,18 @@ function WarehouseTask({ ctx }) {
     return <Waiting>{tr('بانتظار المخزن لتأكيد توفر المنتجات. سيفتح تقويم التوصيل بعد التأكيد.', 'Waiting for the warehouse to confirm availability. The delivery calendar opens after that.')}</Waiting>;
   }
   return (
-    <div className="ao-stack">
-      <p className="ao-muted" style={{ margin: 0 }}>{tr('راجع الكميات في مخزون Shopify. هذه الخطوة لا تغيّر المخزون.', 'Check the quantities in Shopify inventory. This step does not change inventory.')}</p>
-      <div className="ao-list" style={{ border: '1px solid var(--c-line)', borderRadius: '10px' }}>
-        {(order.lineItems?.nodes || []).map((li, i) => (
-          <div key={i} className="ao-row ao-row--between" style={{ padding: '10px 14px', borderBlockStart: i ? '1px solid var(--c-line)' : 0 }}>
-            <span>{li.title}</span><span className="ao-strong">× {li.quantity}</span>
-          </div>
-        ))}
-      </div>
+    <Stack>
+      <P subdued>{tr('راجع الكميات في مخزون Shopify. هذه الخطوة لا تغيّر المخزون.', 'Check the quantities in Shopify inventory. This step does not change inventory.')}</P>
+      <Items order={order} />
       {w?.stock_status === 'unavailable' && <Alert tone="warning">{tr('سُجل سابقاً أن المخزون غير متوفر.', 'Stock was previously recorded as unavailable.')}{w.stock_notes ? ` ${w.stock_notes}` : ''}</Alert>}
-      <Field label={tr('ملاحظات المخزن (اختياري)', 'Warehouse notes (optional)')}><Textarea value={notes} onInput={e => setNotes(e.currentTarget.value)} /></Field>
-      <div className="ao-row ao-row--end">
+      <TextField multiline label={tr('ملاحظات المخزن (اختياري)', 'Warehouse notes (optional)')} value={notes} onValue={setNotes} />
+      <End>
         <Button busy={busy === 'stock-no'} onClick={() => run('stock-no', () => post('/api/orders/workflow', { orderId, stockStatus: 'unavailable', stockNotes: notes }))}>{tr('غير متوفر', 'Not available')}</Button>
         <Button variant="primary" busy={busy === 'stock-yes'} onClick={() => run('stock-yes', () => post('/api/orders/workflow', { orderId, stockStatus: 'available', stockNotes: notes }), { success: tr('تم تأكيد المخزون. التقويم متاح للمبيعات الآن.', 'Stock confirmed. The calendar is now open for Sales.') })}>
           {tr('كل المنتجات متوفرة', 'All products available')}
         </Button>
-      </div>
-    </div>
+      </End>
+    </Stack>
   );
 }
 
@@ -299,31 +290,37 @@ function DateTask({ ctx }) {
   const { w, order, canWork, isSupervisor, isShipping, perms, orderId, run, busy, assignment, isSales } = ctx;
   const canBook = perms.has('delivery.booking.manage') && (canWork || isSupervisor || isShipping);
   const phone = order.shippingAddress?.phone || order.phone;
+  const conf = ctx.data.operations?.confirmation;
+  if (conf && !['confirmed', 'not_required'].includes(conf)) {
+    return <Waiting>{tr('أكّد الطلب مع العميل أولاً (أعلى الصفحة). يفتح تقويم التوصيل بعد التأكيد.', 'Confirm the order with the customer first (above). The delivery calendar opens after confirmation.')}</Waiting>;
+  }
+  if (ctx.data.operations?.cancelRisk?.open) return <Waiting>{tr('بانتظار قرار المشرف بخصوص الإلغاء.', 'Waiting for the shift manager\'s cancellation decision.')}</Waiting>;
   return (
-    <div className="ao-stack">
+    <Stack>
       {w.stage === 'awaiting_callback' && w.callback_at && (
         <Alert tone={parseDate(w.callback_at) < new Date() ? 'critical' : 'warning'}>{tr('موعد معاودة الاتصال', 'Callback due')}: {formatDate(w.callback_at)}</Alert>
       )}
       {!canBook && (
         <Waiting>{isSales && !assignment ? tr('استلم الطلب لتتواصل مع العميل وتحجز الموعد.', 'Claim the order to contact the customer and book the date.') : tr('تحديد الموعد مسؤولية موظف المبيعات المسؤول.', 'The owning Sales employee confirms the date.')}</Waiting>
       )}
-      <div className="ao-row">
-        <Icon name="phone" size={18} />
-        <span className="ao-strong ao-mono" dir="ltr">{phone || '—'}</span>
-        {phone && <Button variant="plain" onClick={() => { try { navigator.clipboard.writeText(phone); toast(tr('تم النسخ', 'Copied')); } catch { /* ignore */ } }}>{tr('نسخ', 'Copy')}</Button>}
-        <span className="ao-small ao-muted">{tr('المحاولات', 'Attempts')}: {w.contact_attempts || 0}</span>
-      </div>
-      <p className="ao-muted ao-small" style={{ margin: 0 }}>{tr('اعرض على العميل المواعيد المتاحة لمنطقته، ثم احجز الموعد الذي يختاره.', 'Offer the available dates for the customer\'s area, then book the one they choose.')}</p>
+      <Row>
+        <Icon name="phone" />
+        <Strong>{ltr(phone || '—')}</Strong>
+        {phone && <s-button variant="tertiary" href={`tel:${phone}`}>{tr('اتصال', 'Call')}</s-button>}
+        <Muted>{tr('المحاولات', 'Attempts')}: {w.contact_attempts || 0}</Muted>
+      </Row>
+      <P subdued>{tr('اعرض على العميل المواعيد المتاحة لمنطقته، ثم احجز الموعد الذي يختاره.', 'Offer the available dates for the customer\'s area, then book the one they choose.')}</P>
       <DeliveryPicker orderId={orderId} canBook={canBook} busy={busy === 'book'}
         onBook={sel => run('book', () => post('/api/orders/fulfillment/action', { orderId, action: 'book', areaId: sel.areaId, slotId: sel.slotId, date: sel.date, notes: sel.notes }), { success: tr('تم حجز الموعد وتحديث Shopify', 'Slot booked and Shopify updated') })} />
       {(canWork || isSupervisor) && <ContactOutcomes ctx={ctx} />}
-    </div>
+    </Stack>
   );
 }
 
 // Phase 2 outcomes when the customer could not confirm a date.
 function ContactOutcomes({ ctx }) {
   const { orderId, run, busy } = ctx;
+  const [open, setOpen] = useState(false);
   const [outcome, setOutcome] = useState('');
   const [notes, setNotes] = useState('');
   const [callbackAt, setCallbackAt] = useState('');
@@ -333,39 +330,33 @@ function ContactOutcomes({ ctx }) {
   async function save() {
     const iso = callbackAt ? new Date(callbackAt).toISOString() : null;
     const r = await run('contact', () => post('/api/orders/workflow/contact', { orderId, outcome, notes, callbackAt: iso }), { success: tr('تم حفظ نتيجة المكالمة', 'Call result saved') });
-    if (!r?.error) { setOutcome(''); setNotes(''); setCallbackAt(''); }
+    if (!r?.error) { setOutcome(''); setNotes(''); setCallbackAt(''); setOpen(false); }
   }
+  if (!open) return <Row><Button variant="plain" onClick={() => setOpen(true)}>{tr('لم يتم التأكيد مع العميل؟', 'Could not confirm with the customer?')}</Button></Row>;
   return (
-    <details className="ao-details" style={{ border: '1px solid var(--c-line)', borderRadius: '10px' }}>
-      <summary>{tr('لم يتم التأكيد مع العميل؟', 'Could not confirm with the customer?')}</summary>
-      <div className="ao-stack">
-        <div className="ao-choice-grid">
-          {options.map(o => (
-            <button key={o.value} type="button" className={`ao-choice ${outcome === o.value ? 'is-selected' : ''}`} onClick={() => setOutcome(o.value)}>
-              <span className="ao-strong">{tr(o.ar, o.en)}</span>
-            </button>
-          ))}
-        </div>
+    <Panel>
+      <Stack>
+        <ChoiceCards label={tr('نتيجة المكالمة', 'Call result')} value={outcome} onValue={setOutcome} options={options.map(o => ({ value: o.value, label: tr(o.ar, o.en) }))} />
         {['no_answer', 'callback', 'needs_modification'].includes(outcome) && (
-          <Field label={outcome === 'callback' ? tr('موعد معاودة الاتصال (مطلوب)', 'Callback time (required)') : tr('موعد معاودة الاتصال (اختياري)', 'Callback time (optional)')}>
-            <Input type="datetime-local" value={callbackAt} min={toDateTimeLocal(new Date().toISOString())} onInput={e => setCallbackAt(e.currentTarget.value)} />
-          </Field>
+          <DateTimeField label={outcome === 'callback' ? tr('موعد معاودة الاتصال (مطلوب)', 'Callback time (required)') : tr('موعد معاودة الاتصال (اختياري)', 'Callback time (optional)')}
+            value={callbackAt} onValue={setCallbackAt} hint={tr('بتوقيت جهازك', 'Your device time')} />
         )}
-        {outcome && <Field label={needsNotes ? tr('ملاحظات (مطلوبة)', 'Notes (required)') : tr('ملاحظات (اختياري)', 'Notes (optional)')}><Textarea value={notes} onInput={e => setNotes(e.currentTarget.value)} /></Field>}
-        <div className="ao-row ao-row--end">
+        {outcome && <TextField multiline label={needsNotes ? tr('ملاحظات (مطلوبة)', 'Notes (required)') : tr('ملاحظات (اختياري)', 'Notes (optional)')} value={notes} onValue={setNotes} />}
+        <End>
+          <Button variant="plain" onClick={() => setOpen(false)}>{tr('إغلاق', 'Close')}</Button>
           <Button variant={outcome === 'customer_cancelled' ? 'critical' : 'primary'} busy={busy === 'contact'}
-            disabled={!outcome || (outcome === 'callback' && !callbackAt) || (needsNotes && !notes.trim())}
+            disabled={!outcome || (outcome === 'callback' && !callbackAt) || (needsNotes && !notes.trim()) || (callbackAt && callbackAt < toDateTimeLocal(new Date().toISOString()))}
             onClick={() => (outcome === 'customer_cancelled' ? setConfirmCancel(true) : save())}>
             {tr('حفظ النتيجة', 'Save result')}
           </Button>
-        </div>
-      </div>
+        </End>
+      </Stack>
       {confirmCancel && (
-        <Confirm title={tr('تأكيد إلغاء العميل', 'Confirm customer cancellation')} tone="critical" confirmLabel={tr('تأكيد الإلغاء', 'Confirm cancellation')}
-          message={tr('سيُحرر أي موعد محجوز وتُزال وسوم التطبيق من Shopify. لا يتم إلغاء الطلب في Shopify.', 'Any booked slot is released and the app\'s Shopify tags are removed. The Shopify order itself is not cancelled.')}
+        <Confirm title={tr('العميل يريد الإلغاء', 'Customer wants to cancel')} tone="critical" confirmLabel={tr('تسجيل خطر الإلغاء', 'Record cancellation risk')}
+          message={tr('لن يُلغى الطلب الآن: يُسجل كخطر إلغاء ويقرر المشرف مع العميل (Retention).', 'The order is not cancelled now: it is recorded as a cancellation risk and the shift manager decides with the customer (Retention).')}
           onConfirm={save} onClose={() => setConfirmCancel(false)} />
       )}
-    </details>
+    </Panel>
   );
 }
 
@@ -379,65 +370,60 @@ function BookedTask({ ctx }) {
   const st = w.fulfillment_status;
   const shipdayPending = w.shipday_action && !w.shipday_action_done_at;
   return (
-    <div className="ao-stack">
+    <Stack>
       {booking && (
-        <div className="ao-row ao-row--between" style={{ padding: '12px 14px', borderRadius: '10px', background: 'var(--c-success-soft)' }}>
-          <div>
-            <div className="ao-small ao-muted">{tr('موعد التوصيل', 'Delivery slot')}</div>
-            <div className="ao-strong">{formatDay(booking.delivery_date)} · {ltr(`${booking.start_time}–${booking.end_time}`)}</div>
-            <div className="ao-small">{booking.route_code} · {booking.area_name_ar}</div>
-          </div>
-          <Icon name="calendar" />
-        </div>
+        <s-banner tone="success" heading={`${formatDay(booking.delivery_date)} · ${ltr(`${booking.start_time}–${booking.end_time}`)}`}>
+          {tr('موعد التوصيل', 'Delivery slot')}: {booking.route_code} · {booking.area_name_ar}
+        </s-banner>
       )}
-      {st === 'gdl_booked' && <p className="ao-muted ao-small" style={{ margin: 0 }}>{tr('السائقون والتوزيع في Shipday. يتابع فريق الشحن التنفيذ هناك.', 'Drivers and dispatch are in Shipday. The Shipping Team follows the run there.')}</p>}
+      {st === 'gdl_booked' && <P subdued>{tr('السائقون والتوزيع في Shipday. يتابع فريق الشحن التنفيذ هناك.', 'Drivers and dispatch are in Shipday. The Shipping Team follows the run there.')}</P>}
       {st === 'express_scheduled' && !isShipping && <Waiting>{tr('بانتظار فريق الشحن لمراجعة الطلب وتعيين السائق في Shipday.', 'Waiting for the Shipping Team to review and assign a Shipday driver.')}</Waiting>}
 
       {st === 'express_scheduled' && isShipping && (
-        <div className="ao-stack">
+        <Stack>
           {shipdayPending && (
             <Alert tone="warning" action={<Button busy={busy === 'shipday_done'} onClick={() => act('shipday_done')}>{tr('تمت الإضافة', 'Added')}</Button>}>
               {tr('أضف الطلب في Shipday أولاً، ثم أكّد هنا.', 'Add the order in Shipday first, then confirm here.')}
             </Alert>
           )}
-          <div className="ao-row ao-row--end">
-            <Button variant="primary" size="lg" disabled={shipdayPending} busy={busy === 'assign_shipday'} onClick={() => act('assign_shipday')}>{tr('تم تعيين السائق في Shipday', 'Driver assigned in Shipday')}</Button>
-          </div>
-        </div>
+          <End>
+            <Button variant="primary" disabled={shipdayPending} busy={busy === 'assign_shipday'} onClick={() => act('assign_shipday')}>{tr('تم تعيين السائق في Shipday', 'Driver assigned in Shipday')}</Button>
+          </End>
+        </Stack>
       )}
 
       {['gdl_booked', 'express_ready'].includes(st) && (isShipping || isSupervisor) && (
-        <div className="ao-row ao-row--end">
+        <End>
           <Button variant="danger-plain" onClick={() => setConfirm('fail')}>{type === 'express' ? tr('مرتجع / تعذر', 'Returned / failed') : tr('تعذر التسليم', 'Delivery failed')}</Button>
           <Button variant="primary" onClick={() => setConfirm('delivered')}>{tr('تم التسليم', 'Delivered')}</Button>
-        </div>
+        </End>
       )}
 
       {['gdl_booked', 'express_scheduled'].includes(st) && canBook && (
-        <div className="ao-row">
-          <Button variant="plain" onClick={() => setRebook(!rebook)}>{rebook ? tr('إخفاء التقويم', 'Hide calendar') : tr('تغيير الموعد', 'Reschedule')}</Button>
+        <Row>
+          <Button variant="plain" icon="calendar" onClick={() => setRebook(!rebook)}>{rebook ? tr('إخفاء التقويم', 'Hide calendar') : tr('تغيير الموعد', 'Reschedule')}</Button>
           <Button variant="danger-plain" onClick={() => setConfirm('cancel_booking')}>{tr('إلغاء الحجز', 'Cancel booking')}</Button>
-        </div>
+        </Row>
       )}
       {rebook && (
         <DeliveryPicker orderId={orderId} canBook={canBook} busy={busy === 'book'} current={booking}
           onBook={async sel => { const r = await run('book', () => post('/api/orders/fulfillment/action', { orderId, action: 'book', ...sel })); if (!r?.error) setRebook(false); }} />
       )}
 
-      {confirm === 'delivered' && <Confirm title={tr('تأكيد التسليم', 'Confirm delivery')} confirmLabel={tr('تم التسليم', 'Delivered')} message={tr('سيتم إغلاق الطلب كمسلَّم.', 'The order will be closed as delivered.')} onConfirm={() => act('mark_delivered')} onClose={() => setConfirm(null)} />}
+      {confirm === 'delivered' && <Confirm title={tr('تأكيد التسليم', 'Confirm delivery')} confirmLabel={tr('تم التسليم', 'Delivered')} message={tr('سيُنفَّذ الطلب في Shopify أولاً (بدون رسالة للعميل). لا يظهر كمسلَّم إلا بعد تأكيد Shopify. في وضع المعاينة يُسجل في التطبيق فقط.', 'The Shopify order is fulfilled first (no customer message). It shows as delivered only after Shopify confirms. In preview mode it is recorded in the app only.')} onConfirm={() => act('mark_delivered')} onClose={() => setConfirm(null)} />}
       {confirm === 'fail' && <Confirm title={tr('تسجيل تعذر التسليم', 'Record a failed delivery')} tone="critical" confirmLabel={tr('تسجيل', 'Record')} reasonLabel={tr('السبب (مطلوب)', 'Reason (required)')} onConfirm={reason => act('mark_failed', { reason })} onClose={() => setConfirm(null)} />}
       {confirm === 'cancel_booking' && <Confirm title={tr('إلغاء الحجز', 'Cancel booking')} tone="critical" confirmLabel={tr('إلغاء الحجز', 'Cancel booking')} message={tr('سيتم تحرير السعة وإزالة وسم التاريخ.', 'Capacity is released and the date tag removed.')} reasonLabel={tr('السبب (مطلوب)', 'Reason (required)')} onConfirm={reason => act('cancel_booking', { reason })} onClose={() => setConfirm(null)} />}
       <MethodFooter ctx={ctx} />
-    </div>
+    </Stack>
   );
 }
 
 function FailedTask({ ctx }) {
   return (
-    <div className="ao-stack">
+    <Stack>
       <Alert tone="critical">{tr('سُجل تعذر التسليم. لإعادة المحاولة يغيّر المشرف طريقة التسليم أو يعيد الحجز.', 'A failed delivery was recorded. A supervisor can change the method to arrange it again.')}</Alert>
       <MethodFooter ctx={ctx} />
-    </div>
+    </Stack>
   );
 }
 
@@ -445,7 +431,7 @@ function FailedTask({ ctx }) {
 
 function useBranches() {
   const [branches, setBranches] = useState(null);
-  useEffect(() => { api('/api/branches').then(r => setBranches((r.branches || []).filter(b => b.pickup_enabled))).catch(() => setBranches([])); }, []);
+  useEffect(() => { api('/api/branches').then(r => setBranches((r.branches || []).filter(b => b.operational))).catch(() => setBranches([])); }, []);
   return branches;
 }
 
@@ -462,38 +448,33 @@ function BranchTask({ ctx }) {
       setStock(s => ({ ...s, [id]: r }));
     } catch (err) { setStock(s => ({ ...s, [id]: { error: err.message } })); }
   }
-  if (!branches) return <Skeleton lines={3} />;
+  useEffect(() => { if (branchId && !stock[branchId]) check(branchId); }, [branchId]);
+  if (!branches) return <Skeleton />;
   if (!branches.length) return <Alert tone="warning">{tr('لا توجد فروع مفعّلة للاستلام. فعّلها من الإعدادات.', 'No pickup branches are enabled. Enable them in Settings.')}</Alert>;
+  const stockText = id => {
+    const s = stock[id];
+    return s === 'loading' ? tr('جاري فحص المخزون...', 'Checking stock...')
+      : s?.error ? s.error
+        : s ? (s.allAvailable ? tr('المخزون متوفر', 'In stock') : tr('المخزون غير كافٍ', 'Not enough stock'))
+          : tr('اختر لفحص المخزون', 'Select to check stock');
+  };
   return (
-    <div className="ao-stack">
-      {data.suggestedBranchId && <p className="ao-muted ao-small" style={{ margin: 0 }}>{tr('الفرع المختار عند الدفع مُحدد مسبقاً.', 'The branch chosen at checkout is preselected.')}</p>}
-      <div className="ao-choice-grid">
-        {branches.map(b => {
-          const s = stock[b.location_id];
-          return (
-            <button key={b.location_id} type="button" className={`ao-choice ${branchId === b.location_id ? 'is-selected' : ''}`} disabled={!allowed}
-              onClick={() => { setBranchId(b.location_id); if (!s) check(b.location_id); }}>
-              <span className="ao-row"><Icon name="store" size={18} /><span className="ao-strong">{b.location_name}</span></span>
-              <small>{s === 'loading' ? tr('جاري فحص المخزون...', 'Checking stock...')
-                : s?.error ? s.error
-                  : s ? (s.allAvailable ? tr('المخزون متوفر', 'In stock') : tr('المخزون غير كافٍ', 'Not enough stock'))
-                    : tr('اضغط لفحص المخزون', 'Tap to check stock')}</small>
-            </button>
-          );
-        })}
-      </div>
-      <div className="ao-row ao-row--end">
+    <Stack>
+      {data.suggestedBranchId && <P subdued>{tr('الفرع المختار عند الدفع مُحدد مسبقاً.', 'The branch chosen at checkout is preselected.')}</P>}
+      <ChoiceCards label={tr('فرع الاستلام', 'Pickup branch')} value={branchId} onValue={setBranchId} disabled={!allowed}
+        options={branches.map(b => ({ value: b.location_id, label: b.location_name, hint: stockText(b.location_id) }))} />
+      <End>
         <Button variant="primary" disabled={!branchId || !allowed} busy={busy === 'set_branch'} onClick={() => run('set_branch', () => post('/api/orders/fulfillment/action', { orderId, action: 'set_branch', locationId: branchId }))}>
           {tr('اعتماد الفرع', 'Use this branch')}
         </Button>
-      </div>
+      </End>
       <MethodFooter ctx={ctx} />
-    </div>
+    </Stack>
   );
 }
 
 function BranchConfirmTask({ ctx }) {
-  const { data, w, isBranch, isWarehouse, isSupervisor, orderId, run, busy, order } = ctx;
+  const { data, w, isBranch, isWarehouse, isSupervisor, orderId, busy, order } = ctx;
   const branchName = data.branch?.location_name || '';
   const myBranch = data.me?.branchLocationId && data.me.branchLocationId === w.pickup_location_id;
   const canConfirm = isSupervisor || isWarehouse || (isBranch && myBranch);
@@ -508,58 +489,62 @@ function BranchConfirmTask({ ctx }) {
       await ctx.run('reload', async () => ({ message: r.message }), { success: false });
     } catch (err) {
       if (err.code === 'insufficient_stock') setShortages(err.body?.shortages || []);
-      else toast(err.message);
+      else toast(err.message, true);
     }
   }
   if (changing) return <BranchTask ctx={{ ...ctx, w: { ...w } }} />;
   return (
-    <div className="ao-stack">
-      <div className="ao-row"><Icon name="store" /><span className="ao-strong">{branchName}</span></div>
-      <p className="ao-muted ao-small" style={{ margin: 0 }}>{tr('سيتم فحص المخزون في هذا الفرع، ثم حجز الكمية للطلب في Shopify، وإبلاغ العميل أن الطلب جاهز.', 'Stock is checked at this branch, reserved for the order in Shopify, and the customer is told the order is ready.')}</p>
-      <div className="ao-list" style={{ border: '1px solid var(--c-line)', borderRadius: '10px' }}>
-        {(order.lineItems?.nodes || []).map((li, i) => (
-          <div key={i} className="ao-row ao-row--between" style={{ padding: '10px 14px', borderBlockStart: i ? '1px solid var(--c-line)' : 0 }}><span>{li.title}</span><span className="ao-strong">× {li.quantity}</span></div>
-        ))}
-      </div>
+    <Stack>
+      <Row><Icon name="store" /><Strong>{branchName}</Strong></Row>
+      <P subdued>{tr('سيتم فحص المخزون في هذا الفرع، ثم حجز الكمية للطلب في Shopify، وإبلاغ العميل أن الطلب جاهز.', 'Stock is checked at this branch, reserved for the order in Shopify, and the customer is told the order is ready.')}</P>
+      <Items order={order} />
       {shortages && (
         <Alert tone="critical" title={tr('المخزون غير كافٍ في هذا الفرع', 'Not enough stock at this branch')}>
-          {shortages.map((s, i) => <div key={i}>{s.title}: {tr('مطلوب', 'need')} {s.needed}, {tr('متاح', 'available')} {s.available}</div>)}
-          <div>{tr('اطلب تحويلاً أو اختر فرعاً آخر.', 'Request a transfer or choose another branch.')}</div>
+          <Stack gap="small-100">
+            {shortages.map((s, i) => <s-text key={i}>{s.title}: {tr('مطلوب', 'need')} {s.needed}, {tr('متاح', 'available')} {s.available}</s-text>)}
+            <s-text>{tr('اطلب تحويلاً أو اختر فرعاً آخر.', 'Request a transfer or choose another branch.')}</s-text>
+          </Stack>
         </Alert>
       )}
       {!canConfirm && <Waiting>{tr('بانتظار موظفي الفرع أو المخزن لتأكيد المخزون.', 'Waiting for the branch or warehouse to confirm stock.')}</Waiting>}
-      <div className="ao-row ao-row--end">
+      <End>
         {(ctx.canWork || isSupervisor) && <Button variant="plain" onClick={() => setChanging(true)}>{tr('تغيير الفرع', 'Change branch')}</Button>}
-        <Button variant="primary" size="lg" disabled={!canConfirm} busy={busy === 'reload'} onClick={confirm}>{tr('المخزون متوفر — احجز وأبلغ العميل', 'In stock — reserve and notify')}</Button>
-      </div>
+        <Button variant="primary" disabled={!canConfirm} busy={busy === 'reload'} onClick={confirm}>{tr('المخزون متوفر — احجز وأبلغ العميل', 'In stock — reserve and notify')}</Button>
+      </End>
       <MethodFooter ctx={ctx} />
-    </div>
+    </Stack>
   );
 }
 
 function HandoverTask({ ctx }) {
-  const { data, w, order, isBranch, isSupervisor, orderId, run, busy } = ctx;
+  const { data, w, order, isBranch, isSupervisor, orderId, run } = ctx;
   const [scan, setScan] = useState('');
   const [confirm, setConfirm] = useState(false);
-  const ref = useRef(null);
   const myBranch = data.me?.branchLocationId && data.me.branchLocationId === w.pickup_location_id;
   const canHand = isSupervisor || (isBranch && myBranch);
   const paid = PAID.includes(order.displayFinancialStatus);
   const matches = scan.trim().replace(/^#/, '') === String(order.name).replace(/^#/, '');
-  useEffect(() => { if (canHand) ref.current?.focus(); }, [canHand]);
+  useEffect(() => {
+    if (!canHand) return;
+    // A USB/Bluetooth scanner types into the focused field.
+    setTimeout(() => { try { document.getElementById('ao-scan')?.focus?.(); } catch { /* ignore */ } }, 100);
+  }, [canHand]);
   return (
-    <div className="ao-stack">
-      <div className="ao-row"><Icon name="store" /><span className="ao-strong">{data.branch?.location_name}</span><Badge tone="success">{tr('جاهز للاستلام', 'Ready for pickup')}</Badge></div>
+    <Stack>
+      <Row><Icon name="store" /><Strong>{data.branch?.location_name}</Strong><Badge tone="success">{tr('جاهز للاستلام', 'Ready for pickup')}</Badge></Row>
       {!canHand && <Waiting>{tr('التسليم يتم بواسطة موظفي هذا الفرع.', 'Handover is done by this branch\'s staff.')}</Waiting>}
-      <Field label={tr('امسح باركود الطلب أو اكتب رقمه', 'Scan the order barcode or type the number')} hint={tr('ماسح USB/Bluetooth يكتب الرقم تلقائياً.', 'A USB/Bluetooth scanner types the number automatically.')}>
-        <input ref={ref} className="ao-input ao-input--scan" inputMode="numeric" autoComplete="off" value={scan} placeholder={order.name} disabled={!canHand}
-          onInput={e => setScan(e.currentTarget.value)} onKeyDown={e => { if (e.key === 'Enter' && matches) setConfirm(true); }} />
-      </Field>
-      {scan && !matches && <Alert tone="critical">{tr('الرقم لا يطابق هذا الطلب.', 'The number does not match this order.')}</Alert>}
+      <s-text-field id="ao-scan" icon="barcode" label={tr('امسح باركود الطلب أو اكتب رقمه', 'Scan the order barcode or type the number')}
+        details={tr('ماسح USB/Bluetooth يكتب الرقم تلقائياً.', 'A USB/Bluetooth scanner types the number automatically.')}
+        value={scan} placeholder={order.name} autocomplete="off" disabled={!canHand || undefined}
+        error={scan && !matches ? tr('الرقم لا يطابق هذا الطلب.', 'The number does not match this order.') : undefined}
+        onInput={e => setScan(e.currentTarget.value)}
+        onChange={e => { if (e.currentTarget.value.trim().replace(/^#/, '') === String(order.name).replace(/^#/, '')) setConfirm(true); }} />
       {!paid && !isSupervisor && <Alert tone="warning">{tr('الدفع غير مؤكد. اطلب من المشرف التجاوز بعد تحصيل الدفع.', 'Payment not confirmed. Ask a supervisor to override after collecting payment.')}</Alert>}
-      <Button variant="primary" size="lg" block disabled={!canHand || !matches || (!paid && !isSupervisor)} onClick={() => setConfirm(true)}>
-        <Icon name="check" />{tr('تأكيد استلام العميل', 'Confirm customer collected')}
-      </Button>
+      <End>
+        <Button variant="primary" icon="check" disabled={!canHand || !matches || (!paid && !isSupervisor)} onClick={() => setConfirm(true)}>
+          {tr('تأكيد استلام العميل', 'Confirm customer collected')}
+        </Button>
+      </End>
       {confirm && (
         <Confirm
           title={tr('تأكيد الاستلام', 'Confirm collection')}
@@ -571,7 +556,7 @@ function HandoverTask({ ctx }) {
           onConfirm={reason => run('handover', () => post('/api/orders/fulfillment/action', { orderId, action: 'handover', scannedName: scan, overrideReason: !paid ? reason : undefined }), { success: tr('تم تسجيل الاستلام', 'Collection recorded') })}
           onClose={() => setConfirm(false)} />
       )}
-    </div>
+    </Stack>
   );
 }
 
@@ -584,64 +569,59 @@ function MethodFooter({ ctx }) {
   const [reason, setReason] = useState('');
   if (!(canWork || isSupervisor)) return null;
   return (
-    <div className="ao-row" style={{ borderBlockStart: '1px solid var(--c-line)', paddingBlockStart: '12px' }}>
-      <Button variant="plain" onClick={() => setMode('type')}>{tr('تغيير طريقة التسليم', 'Change method')}</Button>
-      <Button variant="danger-plain" onClick={() => setMode('cancel')}>{tr('العميل ألغى', 'Customer cancelled')}</Button>
+    <Stack gap="small-300">
+      <s-divider />
+      <Row>
+        <Button variant="plain" onClick={() => setMode('type')}>{tr('تغيير طريقة التسليم', 'Change method')}</Button>
+        <Button variant="danger-plain" onClick={() => setMode('cancel')}>{tr('العميل يريد الإلغاء', 'Customer wants to cancel')}</Button>
+      </Row>
       {mode === 'type' && (
         <Modal title={tr('تغيير طريقة التسليم', 'Change fulfillment method')} onClose={() => setMode(null)} actions={<>
-          <Button onClick={() => setMode(null)}>{tr('رجوع', 'Back')}</Button>
-          <Button variant="primary" disabled={!newType || !reason.trim()} busy={ctx.busy === 'type'} onClick={async () => {
+          <Button slot="secondary-actions" onClick={() => setMode(null)}>{tr('رجوع', 'Back')}</Button>
+          <Button slot="primary-action" variant="primary" disabled={!newType || !reason.trim()} busy={ctx.busy === 'type'} onClick={async () => {
             const r = await run('type', () => post('/api/orders/fulfillment/type', { orderId, type: newType, reason }));
             if (!r?.error) setMode(null);
           }}>{tr('حفظ', 'Save')}</Button>
         </>}>
-          <div className="ao-stack">
-            <div className="ao-choice-grid">
-              {FULFILLMENT_TYPES.filter(t => t.value !== type).map(t => (
-                <button key={t.value} type="button" className={`ao-choice ${newType === t.value ? 'is-selected' : ''}`} onClick={() => setNewType(t.value)}>
-                  <span className="ao-strong">{tr(t.ar, t.en)}</span><small>{tr(t.hint_ar, t.hint_en)}</small>
-                </button>
-              ))}
-            </div>
-            <Field label={tr('السبب (مطلوب)', 'Reason (required)')}><Textarea value={reason} onInput={e => setReason(e.currentTarget.value)} /></Field>
-            {CALENDAR.includes(type) && w?.fulfillment_status?.endsWith('booked') && <Alert tone="info">{tr('سيُلغى الحجز الحالي وتُحرر السعة.', 'The current booking is cancelled and its capacity released.')}</Alert>}
-          </div>
+          <ChoiceCards label={tr('الطريقة الجديدة', 'New method')} value={newType} onValue={setNewType} options={methodOptions(FULFILLMENT_TYPES.filter(t => t.value !== type))} />
+          <TextField multiline label={tr('السبب (مطلوب)', 'Reason (required)')} value={reason} onValue={setReason} />
+          {CALENDAR.includes(type) && w?.fulfillment_status?.endsWith('booked') && <Alert tone="info">{tr('سيُلغى الحجز الحالي وتُحرر السعة.', 'The current booking is cancelled and its capacity released.')}</Alert>}
         </Modal>
       )}
       {mode === 'cancel' && (
-        <Confirm title={tr('العميل ألغى الطلب', 'Customer cancelled the order')} tone="critical" confirmLabel={tr('تأكيد الإلغاء', 'Confirm cancellation')}
-          message={tr('سيُحرر أي حجز وتُزال وسوم التطبيق. الطلب في Shopify لا يُلغى تلقائياً.', 'Any booking is released and the app tags removed. The Shopify order is not cancelled automatically.')}
+        <Confirm title={tr('العميل يريد الإلغاء', 'Customer wants to cancel')} tone="critical" confirmLabel={tr('تسجيل خطر الإلغاء', 'Record cancellation risk')}
+          message={tr('لن يُلغى الطلب الآن: يُسجل كخطر إلغاء ويقرر المشرف مع العميل (Retention). الحجز يبقى حتى القرار.', 'The order is not cancelled now: it is recorded as a cancellation risk and the shift manager decides with the customer (Retention). The booking stays until then.')}
           reasonLabel={tr('السبب (مطلوب)', 'Reason (required)')}
           onConfirm={notes => run('contact', () => post('/api/orders/workflow/contact', { orderId, outcome: 'customer_cancelled', notes }))}
           onClose={() => setMode(null)} />
       )}
-    </div>
+    </Stack>
   );
 }
 
 function CancelledTask({ ctx }) {
   const { w, canWork, isSupervisor, orderId, run, busy } = ctx;
   return (
-    <div className="ao-stack">
+    <Stack>
       <Alert tone="critical">{w.contact_notes || tr('ألغى العميل الطلب.', 'The customer cancelled.')}</Alert>
       {(canWork || isSupervisor) && w.stock_status === 'available' && (
-        <div className="ao-row ao-row--end">
+        <End>
           <Button busy={busy === 'reopen'} onClick={() => run('reopen', () => post('/api/orders/workflow/contact', { orderId, outcome: 'customer_confirmed', notes: 'Customer changed their mind' }))}>{tr('العميل تراجع عن الإلغاء', 'Customer changed their mind')}</Button>
-        </div>
+        </End>
       )}
-    </div>
+    </Stack>
   );
 }
 
 function DoneTask({ ctx }) {
   const { w, data } = ctx;
   return (
-    <div className="ao-stack">
-      <div className="ao-row"><Icon name="check" /><span className="ao-strong">{statusLabel(w.fulfillment_status)}</span></div>
-      {w.collected_at && <div className="ao-small ao-muted">{tr('وقت الاستلام', 'Collected at')}: {formatDate(w.collected_at)}</div>}
+    <Stack>
+      <Row><Icon name="check" tone="success" /><Strong>{statusLabel(w.fulfillment_status)}</Strong></Row>
+      {w.collected_at && <Muted>{tr('وقت الاستلام', 'Collected at')}: {formatDate(w.collected_at)}</Muted>}
       {w.payment_override_reason && <Alert tone="warning">{tr('تجاوز الدفع بواسطة مشرف', 'Payment override by a supervisor')}: {w.payment_override_reason}</Alert>}
       {data.sync?.shopify_fulfillment && <SyncLine s={data.sync.shopify_fulfillment} label={tr('تنفيذ Shopify', 'Shopify fulfillment')} />}
-    </div>
+    </Stack>
   );
 }
 
@@ -660,15 +640,18 @@ function Completed({ ctx }) {
   if (data.booking && data.booking.status !== 'cancelled') rows.push([tr('الموعد', 'Slot'), `${formatDay(data.booking.delivery_date)} ${ltr(`${data.booking.start_time}–${data.booking.end_time}`)}`, data.booking.route_code]);
   if (!rows.length) return null;
   return (
-    <Card title={tr('ما تم إنجازه', 'Done so far')} flush>
-      <div className="ao-list">
+    <Card title={tr('ما تم إنجازه', 'Done so far')}>
+      <Stack gap="small-300">
         {rows.map(([k, v, meta], i) => (
-          <div key={i} className="ao-row ao-row--between" style={{ padding: '10px 16px', borderBlockStart: i ? '1px solid var(--c-line)' : 0 }}>
-            <span className="ao-row"><span style={{ color: 'var(--c-success)' }}><Icon name="check" size={16} /></span><span className="ao-muted ao-small">{k}</span><span className="ao-strong">{v}</span></span>
-            <span className="ao-small ao-muted">{meta}</span>
-          </div>
+          <Row key={i} align="start">
+            <Icon name="check" tone="success" />
+            <s-stack gap="none">
+              <s-text><s-text color="subdued">{k}: </s-text><s-text type="strong">{v}</s-text></s-text>
+              {meta ? <s-text color="subdued">{meta}</s-text> : null}
+            </s-stack>
+          </Row>
         ))}
-      </div>
+      </Stack>
     </Card>
   );
 }
@@ -677,35 +660,38 @@ function Completed({ ctx }) {
 // Reference panels
 // ---------------------------------------------------------------------------
 
-function Panel({ title, children, defaultOpen = true }) {
+function Collapsible({ title, children, defaultOpen = true }) {
+  const [open, setOpen] = useState(defaultOpen);
   return (
-    <section className="ao-card">
-      <details className="ao-details" open={defaultOpen}>
-        <summary>{title}</summary>
-        <div>{children}</div>
-      </details>
-    </section>
+    <s-section>
+      <Stack>
+        <s-clickable onClick={() => setOpen(!open)} accessibilityLabel={title}>
+          <Spread><s-heading>{title}</s-heading><s-icon type={open ? 'chevron-up' : 'chevron-down'} /></Spread>
+        </s-clickable>
+        {open ? children : null}
+      </Stack>
+    </s-section>
   );
 }
 
 function CustomerPanel({ order }) {
   const a = order.shippingAddress;
   return (
-    <Panel title={tr('العميل والمنتجات', 'Customer and items')}>
-      <dl className="ao-kv">
-        <dt>{tr('الاسم', 'Name')}</dt><dd>{a?.name || '—'}</dd>
-        <dt>{tr('الهاتف', 'Phone')}</dt><dd className="ao-mono"><bdi dir="ltr">{a?.phone || order.phone || '—'}</bdi></dd>
-        <dt>{tr('العنوان', 'Address')}</dt><dd>{[a?.address1, a?.address2, a?.city, a?.province].filter(Boolean).join('، ') || '—'}</dd>
-        <dt>{tr('الشحن عند الدفع', 'Checkout rate')}</dt><dd>{order.shippingLines?.nodes?.[0]?.title || '—'}</dd>
-      </dl>
-      <hr className="ao-divider" />
-      <div className="ao-stack" style={{ gap: '6px' }}>
+    <Collapsible title={tr('العميل والمنتجات', 'Customer and items')}>
+      <KeyValue rows={[
+        [tr('الاسم', 'Name'), a?.name || '—'],
+        [tr('الهاتف', 'Phone'), ltr(a?.phone || order.phone || '—')],
+        [tr('العنوان', 'Address'), [a?.address1, a?.address2, a?.city, a?.province].filter(Boolean).join('، ') || '—'],
+        [tr('الشحن عند الدفع', 'Checkout rate'), order.shippingLines?.nodes?.[0]?.title || '—'],
+      ]} />
+      <s-divider />
+      <Stack gap="small-200">
         {(order.lineItems?.nodes || []).map((li, i) => (
-          <div key={i} className="ao-row ao-row--between"><span>{li.title} <span className="ao-muted">× {li.quantity}</span></span><span className="ao-small ao-muted ao-mono">{li.sku || ''}</span></div>
+          <Spread key={i}><s-text>{li.title} <s-text color="subdued">× {li.quantity}</s-text></s-text><Muted>{li.sku || ''}</Muted></Spread>
         ))}
-        <div className="ao-row ao-row--between ao-strong"><span>{tr('الإجمالي', 'Total')}</span><span>{formatMoney(order.totalPriceSet?.shopMoney)}</span></div>
-      </div>
-    </Panel>
+        <Spread><Strong>{tr('الإجمالي', 'Total')}</Strong><Strong>{formatMoney(order.totalPriceSet?.shopMoney)}</Strong></Spread>
+      </Stack>
+    </Collapsible>
   );
 }
 
@@ -719,7 +705,7 @@ function SyncLine({ s, label }) {
     conflict: ['critical', tr('تعارض: تغيّر في Shopify', 'Conflict: changed in Shopify')],
   };
   const [tone, text] = map[s.status] || ['neutral', s.status];
-  return <div className="ao-row ao-row--between ao-small" style={{ marginBlockStart: '8px' }}><span className="ao-muted">{label}</span><Badge tone={tone}>{text}</Badge></div>;
+  return <Spread><Muted>{label}</Muted><Badge tone={tone}>{text}</Badge></Spread>;
 }
 
 function NotePanel({ ctx }) {
@@ -749,35 +735,35 @@ function NotePanel({ ctx }) {
     } finally { setBusy(false); }
   }
   return (
-    <Panel title={tr('ملاحظة الطلب في Shopify', 'Shopify order note')}>
+    <Collapsible title={tr('ملاحظة الطلب في Shopify', 'Shopify order note')}>
       {err && <Alert tone="critical">{err}</Alert>}
       {!editing && (
-        <div className="ao-stack">
-          <div style={{ whiteSpace: 'pre-wrap' }}>{order.note || <span className="ao-muted">{tr('لا توجد ملاحظة', 'No note')}</span>}</div>
-          <div><Button variant="plain" onClick={start}>{tr('تعديل', 'Edit')}</Button></div>
-        </div>
+        <Stack gap="small-300">
+          <s-paragraph color={order.note ? undefined : 'subdued'}>{order.note || tr('لا توجد ملاحظة', 'No note')}</s-paragraph>
+          <Row><Button variant="plain" icon="edit" onClick={start}>{tr('تعديل', 'Edit')}</Button></Row>
+        </Stack>
       )}
       {editing && (
-        <div className="ao-stack">
+        <Stack gap="small-300">
           {conflictNote !== null && (
-            <Alert tone="warning" title={tr('تغيّرت الملاحظة في Shopify', 'The note changed in Shopify')}>
-              <div style={{ whiteSpace: 'pre-wrap', margin: '6px 0' }}>{conflictNote || '—'}</div>
-              <div className="ao-row">
+            <Alert tone="warning" title={tr('تغيّرت الملاحظة في Shopify', 'The note changed in Shopify')}
+              action={<Row>
                 <Button onClick={() => { setText(`${conflictNote}\n${text}`.trim()); setBase(conflictNote); setConflictNote(null); setErr(''); }}>{tr('دمج النصين', 'Combine both')}</Button>
                 <Button variant="plain" onClick={() => { setText(conflictNote); setBase(conflictNote); setConflictNote(null); setErr(''); }}>{tr('استخدام نص Shopify', 'Use Shopify version')}</Button>
-              </div>
+              </Row>}>
+              {conflictNote || '—'}
             </Alert>
           )}
-          <Textarea value={text} maxLength={5000} onInput={e => setText(e.currentTarget.value)} />
-          <span className="ao-small ao-muted">{tr('قد يراها السائقون في Shipday. اكتب تعليمات العميل فقط.', 'Drivers may see this in Shipday. Keep it to customer delivery instructions.')}</span>
-          <div className="ao-row ao-row--end">
+          <TextField multiline rows={4} label={tr('الملاحظة', 'Note')} value={text} maxLength={5000} onValue={setText}
+            hint={tr('قد يراها السائقون في Shipday. اكتب تعليمات العميل فقط.', 'Drivers may see this in Shipday. Keep it to customer delivery instructions.')} />
+          <End>
             <Button onClick={() => { setEditing(false); setErr(''); setConflictNote(null); }}>{tr('إلغاء', 'Cancel')}</Button>
             <Button variant="primary" busy={busy} disabled={conflictNote !== null} onClick={save}>{tr('حفظ', 'Save')}</Button>
-          </div>
-        </div>
+          </End>
+        </Stack>
       )}
       {data.sync?.shopify_note && <SyncLine s={data.sync.shopify_note} label={tr('الملاحظة', 'Note')} />}
-    </Panel>
+    </Collapsible>
   );
 }
 
@@ -787,17 +773,17 @@ function TagsPanel({ ctx }) {
   const current = data.tags?.current || [];
   const preview = data.sync?.shopify_tags?.preview;
   return (
-    <Panel title={tr('وسوم Shopify', 'Shopify tags')} defaultOpen={false}>
-      <div className="ao-row">
-        {current.length === 0 && <span className="ao-muted">{tr('لا توجد وسوم', 'No tags')}</span>}
-        {current.map(t => <span key={t} className={`ao-tag ${managed.has(t) ? 'ao-tag--managed' : ''}`}>{t}</span>)}
-      </div>
+    <Collapsible title={tr('وسوم Shopify', 'Shopify tags')} defaultOpen={false}>
+      <Row>
+        {current.length === 0 && <Muted>{tr('لا توجد وسوم', 'No tags')}</Muted>}
+        {current.map(t => <Badge key={t} tone={managed.has(t) ? 'info' : 'neutral'}>{t}</Badge>)}
+      </Row>
       {data.sync?.shopify_tags?.status === 'preview' && preview && (preview.add?.length || preview.remove?.length) ? (
-        <p className="ao-small ao-muted">{tr('عند التفعيل سيُضاف', 'When live, would add')}: {(preview.add || []).join(', ') || '—'}{preview.remove?.length ? ` · ${tr('ويُزال', 'remove')}: ${preview.remove.join(', ')}` : ''}</p>
+        <Muted>{tr('عند التفعيل سيُضاف', 'When live, would add')}: {(preview.add || []).join(', ') || '—'}{preview.remove?.length ? ` · ${tr('ويُزال', 'remove')}: ${preview.remove.join(', ')}` : ''}</Muted>
       ) : null}
-      <p className="ao-small ao-muted" style={{ marginBlockEnd: 0 }}>{tr('الوسوم الملوّنة يديرها التطبيق. الوسوم الأخرى لا تُمس.', 'Highlighted tags are managed by the app. Other tags are never touched.')}</p>
+      <Muted>{tr('الوسوم الزرقاء يديرها التطبيق. الوسوم الأخرى لا تُمس.', 'Blue tags are managed by the app. Other tags are never touched.')}</Muted>
       {data.sync?.shopify_tags && <SyncLine s={data.sync.shopify_tags} label={tr('الوسوم', 'Tags')} />}
-    </Panel>
+    </Collapsible>
   );
 }
 
@@ -808,32 +794,36 @@ const TL = {
   'fulfillment.book': ['حجز موعد التوصيل', 'Booked delivery'], 'fulfillment.reschedule': ['غيّر الموعد', 'Rescheduled'], 'fulfillment.cancel_booking': ['ألغى الحجز', 'Cancelled booking'],
   'fulfillment.set_branch': ['اختار الفرع', 'Chose the branch'], 'fulfillment.mark_ready': ['أكد المخزون وجهّز للاستلام', 'Confirmed stock, ready for pickup'],
   'fulfillment.handover': ['سلّم الطلب', 'Handed over'], 'fulfillment.assign_shipday': ['عيّن السائق في Shipday', 'Assigned driver in Shipday'],
-  'fulfillment.mark_delivered': ['سجّل التسليم', 'Marked delivered'], 'fulfillment.mark_failed': ['سجّل تعذر التسليم', 'Marked failed'],
+  'fulfillment.mark_delivered': ['سجّل التسليم', 'Marked delivered'], 'fulfillment.mark_failed': ['سجّل تعذر التسليم', 'Marked failed'], 'fulfillment.delivery_sync_failed': ['فشل تنفيذ الطلب في Shopify', 'Shopify fulfillment failed'],
   'fulfillment.shipday_done': ['أكد إجراء Shipday', 'Confirmed Shipday action'], 'order.note_edit': ['عدّل الملاحظة', 'Edited the note'],
+  'order.confirmation': ['سجّل نتيجة التأكيد', 'Confirmation result'], 'order.cancel_risk': ['خطر إلغاء → المشرف', 'Cancellation risk → shift manager'],
+  'order.cancel_risk_resolved': ['قرار خطر الإلغاء', 'Cancellation risk decided'], 'order.shopify_cancelled': ['أُلغي في Shopify', 'Cancelled in Shopify'],
   'booking.booked': ['حجز', 'Booked'], 'booking.rescheduled': ['أعاد الجدولة', 'Rescheduled'], 'booking.cancelled': ['ألغى الحجز', 'Booking cancelled'],
 };
 
 function TimelinePanel({ ctx }) {
   const items = (ctx.data.timeline || []).filter(i => !i.action.startsWith('booking.') || !ctx.data.timeline.some(x => x.action === `fulfillment.${i.action === 'booking.booked' ? 'book' : 'reschedule'}` && Math.abs(parseDate(x.at) - parseDate(i.at)) < 5000));
   return (
-    <Panel title={tr('سجل النشاط', 'Activity')} defaultOpen={false}>
-      {!items.length && <span className="ao-muted">{tr('لا يوجد نشاط بعد', 'No activity yet')}</span>}
-      <ul className="ao-timeline">
+    <Collapsible title={tr('سجل النشاط', 'Activity')} defaultOpen={false}>
+      {!items.length && <Muted>{tr('لا يوجد نشاط بعد', 'No activity yet')}</Muted>}
+      <Stack gap="small-300">
         {items.slice(0, 40).map((item, i) => {
           const label = TL[item.action] ? tr(...TL[item.action]) : item.action;
-          const detail = item.after?.contact_status ? outcomeLabel(item.after.contact_status)
+          const detail = item.after?.decision ? (item.after.decision === 'retained' ? tr('تم الاحتفاظ بالعميل', 'retained') : tr('اعتماد الإلغاء', 'cancellation approved'))
+            : item.after?.outcome ? confirmationLabel(item.after.confirmation) || item.after.outcome
+            : item.after?.contact_status ? outcomeLabel(item.after.contact_status)
             : item.after?.type ? typeLabel(item.after.type)
               : item.after?.date ? `${item.after.date}${item.after.route ? ` · ${item.after.route}` : ''}`
                 : item.after?.status ? statusLabel(item.after.status) : '';
-          const tone = /delivered|handover|book$/.test(item.action) ? 'is-success' : /failed|cancel/.test(item.action) ? 'is-warning' : '';
+          const tone = /delivered|handover|book$/.test(item.action) ? 'success' : /failed|cancel/.test(item.action) ? 'warning' : undefined;
           return (
-            <li key={i} className={tone}>
-              <div>{label}{detail ? <span className="ao-muted"> · {detail}</span> : null}</div>
-              <div className="ao-small ao-muted">{item.actor || tr('النظام', 'System')} · {formatDate(item.at)}{item.metadata?.reason ? ` · ${item.metadata.reason}` : ''}</div>
-            </li>
+            <s-stack key={i} gap="none">
+              <s-text tone={tone}>{label}{detail ? ` · ${detail}` : ''}</s-text>
+              <s-text color="subdued">{item.actor || tr('النظام', 'System')} · {formatDate(item.at)}{item.metadata?.reason ? ` · ${item.metadata.reason}` : ''}</s-text>
+            </s-stack>
           );
         })}
-      </ul>
-    </Panel>
+      </Stack>
+    </Collapsible>
   );
 }

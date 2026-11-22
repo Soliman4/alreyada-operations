@@ -11,6 +11,13 @@ automatically_update_urls_on_dev = true
 [webhooks]
 api_version = "2026-07"
 
+  # Operations Phase 1 (decision D5): new and changed orders reach the
+  # confirmation queue quickly. HMAC-verified by the Worker; the 5-minute
+  # cron poll remains the safety net. No new scopes (read_orders via write_orders).
+  [[webhooks.subscriptions]]
+  topics = [ "orders/create", "orders/updated", "orders/cancelled" ]
+  uri = "https://alreyada-delivery-api.alreadydeliveryeg.workers.dev/webhooks/shopify"
+
 [access.admin]
 direct_api_mode = "online"
 embedded_app_direct_api_access = true

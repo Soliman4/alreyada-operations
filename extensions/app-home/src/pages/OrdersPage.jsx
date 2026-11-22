@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso';
 import { api, orderNumericId } from '../lib/api.js';
-import { tr, ltr, formatDate, formatMoney, typeLabel, nextStep, nextTone, paymentLabel, paymentTone, syncSummary } from '../lib/i18n.js';
-import { Page, Card, Button, Badge, Alert, Tabs, Input, Select, Empty, Skeleton, Icon } from '../ui/kit.jsx';
+import { tr, ltr, formatDate, formatMoney, typeLabel, nextStep, nextTone, paymentLabel, paymentTone, syncSummary, opsStageLabel, opsStageTone, slaLabel, slaTone } from '../lib/i18n.js';
+import { Page, Card, Button, Badge, Alert, Select, TextField, Empty, Skeleton, Columns, Row, Spread, Stack, Muted } from '../ui/kit.jsx';
 
 const VIEWS = [
   { value: 'all', ar: 'الكل', en: 'All' },
   { value: 'mine', ar: 'طلباتي', en: 'Mine' },
+  { value: 'confirm', ar: 'بانتظار التأكيد', en: 'Awaiting confirmation' },
+  { value: 'not_reached', ar: 'لم يتم الوصول', en: 'Not reached' },
+  { value: 'cancel_risk', ar: 'خطر إلغاء', en: 'Cancellation risk' },
+  { value: 'high_value', ar: 'قيمة عالية / VIP', en: 'High value / VIP' },
   { value: 'stock', ar: 'بانتظار المخزن', en: 'Awaiting warehouse' },
   { value: 'date', ar: 'تأكيد الموعد', en: 'Confirm date' },
   { value: 'callbacks', ar: 'معاودة الاتصال', en: 'Callbacks' },
@@ -23,6 +27,8 @@ function initialView(url) {
   try { const v = new URLSearchParams(url.split('?')[1] || '').get('view'); return VIEWS.some(x => x.value === v) ? v : 'all'; } catch { return 'all'; }
 }
 
+const EMPTY_FILTERS = { search: '', payment: 'all', fulfillment: 'all', source: 'all' };
+
 export default function OrdersPage() {
   const location = useLocation();
   const [view, setView] = useState(initialView(location.url));
@@ -32,8 +38,7 @@ export default function OrdersPage() {
   const [page, setPage] = useState(0);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
-  const [filters, setFilters] = useState({ search: '', payment: 'all', fulfillment: 'all', source: 'all' });
-  const [showFilters, setShowFilters] = useState(false);
+  const [filters, setFilters] = useState(EMPTY_FILTERS);
 
   async function load({ cursor = null, pageNo = 0, v = view, f = filters } = {}) {
     try {
@@ -58,96 +63,90 @@ export default function OrdersPage() {
   const apply = f => { setFilters(f); setCursors([null]); load({ f }); };
   const open = o => location.route(`/orders/${orderNumericId(o.id)}`);
   const activeFilters = [filters.search, filters.payment !== 'all', filters.fulfillment !== 'all', filters.source !== 'all'].filter(Boolean).length;
+  const owner = o => (o.assignment?.employeeId ? (o.assignment.isAssignedToMe ? tr('أنت', 'You') : o.assignment.employeeName) : tr('غير مستلم', 'Unclaimed'));
 
   return (
     <Page title={tr('الطلبات', 'Orders')} subtitle={tr('ابحث، صفِّ، وافتح مساحة عمل الطلب', 'Search, filter and open an order workspace')}
-      actions={<Button icon="search" variant="plain" onClick={() => load({ cursor: cursors[page], pageNo: page })} aria-label={tr('تحديث', 'Refresh')}>{tr('تحديث', 'Refresh')}</Button>}>
-      <Tabs value={view} onChange={changeView} items={VIEWS.map(v => ({ value: v.value, label: tr(v.ar, v.en) }))} />
-
-      {view === 'all' && (
-        <div className="ao-stack" style={{ marginBlockEnd: '16px' }}>
-          <form className="ao-row" style={{ flexWrap: 'nowrap' }} onSubmit={e => { e.preventDefault(); apply({ ...filters, search }); }}>
-            <Input type="search" value={search} onInput={e => setSearch(e.currentTarget.value)} placeholder={tr('رقم الطلب، البريد، أو الهاتف', 'Order number, email or phone')} aria-label={tr('بحث', 'Search')} />
-            <Button type="submit" variant="primary" icon="search" aria-label={tr('بحث', 'Search')} />
-            <Button onClick={() => setShowFilters(!showFilters)}>{tr('تصفية', 'Filters')}{activeFilters ? ` (${activeFilters})` : ''}</Button>
-          </form>
-          {showFilters && (
-            <Card>
-              <div style={{ display: 'grid', gap: '12px', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))' }}>
-                <Select aria-label={tr('الدفع', 'Payment')} value={filters.payment} onChange={e => apply({ ...filters, payment: e.currentTarget.value })} options={[
+      actions={<Button slot="secondary-actions" icon="refresh" onClick={() => load({ cursor: cursors[page], pageNo: page })}>{tr('تحديث', 'Refresh')}</Button>}>
+      <Card>
+        <Stack>
+          <Select label={tr('العرض', 'View')} value={view} onValue={changeView} options={VIEWS.map(v => ({ value: v.value, label: tr(v.ar, v.en) }))} />
+          {view === 'all' && (
+            <Stack gap="small-300">
+              <s-search-field label={tr('بحث', 'Search')} labelAccessibilityVisibility="exclusive" value={search}
+                placeholder={tr('رقم الطلب، البريد، أو الهاتف', 'Order number, email or phone')}
+                onInput={e => setSearch(e.currentTarget.value)}
+                onChange={e => apply({ ...filters, search: e.currentTarget.value })} />
+              <Columns cols={3} min={600} gap="small-300">
+                <Select label={tr('الدفع', 'Payment')} value={filters.payment} onValue={v => apply({ ...filters, payment: v })} options={[
                   { value: 'all', label: tr('كل حالات الدفع', 'All payment statuses') }, { value: 'paid', label: tr('مدفوع', 'Paid') }, { value: 'pending', label: tr('بانتظار الدفع', 'Pending') },
                   { value: 'authorized', label: tr('مصرح', 'Authorized') }, { value: 'partially_paid', label: tr('مدفوع جزئياً', 'Partially paid') }, { value: 'refunded', label: tr('مسترد', 'Refunded') }]} />
-                <Select aria-label={tr('التنفيذ', 'Fulfillment')} value={filters.fulfillment} onChange={e => apply({ ...filters, fulfillment: e.currentTarget.value })} options={[
+                <Select label={tr('التنفيذ', 'Fulfillment')} value={filters.fulfillment} onValue={v => apply({ ...filters, fulfillment: v })} options={[
                   { value: 'all', label: tr('كل حالات التنفيذ', 'All fulfillment') }, { value: 'unshipped', label: tr('غير منفذ', 'Unfulfilled') },
                   { value: 'partial', label: tr('منفذ جزئياً', 'Partially fulfilled') }, { value: 'fulfilled', label: tr('منفذ', 'Fulfilled') }, { value: 'on_hold', label: tr('معلق', 'On hold') }]} />
-                <Select aria-label={tr('المصدر', 'Source')} value={filters.source} onChange={e => apply({ ...filters, source: e.currentTarget.value })} options={[
+                <Select label={tr('المصدر', 'Source')} value={filters.source} onValue={v => apply({ ...filters, source: v })} options={[
                   { value: 'all', label: tr('كل المصادر', 'All sources') }, { value: 'web', label: tr('المتجر الإلكتروني', 'Online store') },
                   { value: 'pos', label: 'POS' }, { value: 'shopify_draft_order', label: tr('يدوي', 'Manual') }]} />
-              </div>
-              {activeFilters > 0 && <div style={{ marginTop: '12px' }}><Button variant="plain" onClick={() => { setSearch(''); apply({ search: '', payment: 'all', fulfillment: 'all', source: 'all' }); }}>{tr('مسح الفلاتر', 'Clear filters')}</Button></div>}
-            </Card>
+              </Columns>
+              {activeFilters > 0 && <Row><Button variant="plain" onClick={() => { setSearch(''); apply(EMPTY_FILTERS); }}>{tr('مسح الفلاتر', 'Clear filters')} ({activeFilters})</Button></Row>}
+            </Stack>
           )}
-        </div>
-      )}
+        </Stack>
+      </Card>
 
       {error && <Alert tone="critical">{error}</Alert>}
-      <Card flush>
-        {orders === null && <div style={{ padding: '16px' }}><Skeleton lines={6} /></div>}
+      <s-section padding="none">
+        {orders === null && <Skeleton />}
         {orders && !orders.length && !error && <Empty title={tr('لا توجد طلبات هنا', 'No orders here')}>{tr('جرّب عرضاً آخر أو غيّر البحث.', 'Try another view or change the search.')}</Empty>}
         {orders && orders.length > 0 && (
-          <table className="ao-table ao-table--cards">
-            <thead>
-              <tr>
-                <th>{tr('الطلب', 'Order')}</th><th>{tr('العميل', 'Customer')}</th><th>{tr('طريقة التسليم', 'Method')}</th>
-                <th>{tr('الخطوة التالية', 'Next step')}</th><th>{tr('المسؤول', 'Owner')}</th><th>{tr('الدفع', 'Payment')}</th>
-                <th>{tr('الإجمالي', 'Total')}</th><th>{tr('Shopify', 'Shopify')}</th>
-              </tr>
-            </thead>
-            <tbody>
+          <s-table variant="auto" paginate hasPreviousPage={page > 0} hasNextPage={Boolean(pageInfo.hasNextPage)}
+            onPreviousPage={() => load({ cursor: cursors[page - 1] || null, pageNo: page - 1 })}
+            onNextPage={() => { const next = [...cursors]; next[page + 1] = pageInfo.endCursor; setCursors(next); load({ cursor: pageInfo.endCursor, pageNo: page + 1 }); }}>
+            <s-table-header-row>
+              <s-table-header listSlot="primary">{tr('الطلب', 'Order')}</s-table-header>
+              <s-table-header listSlot="secondary">{tr('العميل', 'Customer')}</s-table-header>
+              <s-table-header listSlot="inline">{tr('المرحلة', 'Stage')}</s-table-header>
+              <s-table-header listSlot="labeled">{tr('الخطوة التالية', 'Next step')}</s-table-header>
+              <s-table-header listSlot="labeled">{tr('طريقة التسليم', 'Method')}</s-table-header>
+              <s-table-header listSlot="labeled">{tr('المسؤول', 'Owner')}</s-table-header>
+              <s-table-header listSlot="inline">{tr('الدفع', 'Payment')}</s-table-header>
+              <s-table-header listSlot="labeled" format="currency">{tr('الإجمالي', 'Total')}</s-table-header>
+              <s-table-header listSlot="labeled">Shopify</s-table-header>
+            </s-table-header-row>
+            <s-table-body>
               {orders.map(o => {
                 const w = o.workflow;
                 const sync = syncSummary(w?.sync);
+                const linkId = `order-${orderNumericId(o.id)}`;
                 return (
-                  <tr key={o.id} onClick={() => open(o)} tabIndex={0} onKeyDown={e => { if (e.key === 'Enter') open(o); }}>
-                    <td className="ao-td-primary">
-                      <span><span className="ao-strong">{ltr(o.name)}</span><span className="ao-small ao-muted" style={{ display: 'block' }}>{formatDate(o.createdAt)}</span></span>
-                      <span className="ao-show-sm"><Badge tone={nextTone(w)}>{nextStep(w)}</Badge></span>
-                    </td>
-                    {/* Phone: one compact block instead of a row per field */}
-                    <td className="ao-td-sm-only">
-                      <span>{o.shippingAddress?.name || o.email || '—'}{o.shippingAddress?.city ? <span className="ao-muted"> · {o.shippingAddress.city}</span> : null}</span>
-                    </td>
-                    <td className="ao-td-sm-only">
-                      {w?.fulfillment_type && <Badge tone="info" plain>{typeLabel(w.fulfillment_type)}</Badge>}
-                      <Badge tone={paymentTone(o.displayFinancialStatus)}>{paymentLabel(o.displayFinancialStatus)}</Badge>
-                      <span className="ao-strong">{formatMoney(o.totalPriceSet?.shopMoney)}</span>
-                      <span className="ao-small ao-muted">· {o.assignment?.employeeId ? (o.assignment.isAssignedToMe ? tr('أنت', 'You') : o.assignment.employeeName) : tr('غير مستلم', 'Unclaimed')}</span>
-                    </td>
-                    <td className="ao-td-hide-sm">{o.shippingAddress?.name || o.email || '—'}{o.shippingAddress?.city ? <span className="ao-small ao-muted"> · {o.shippingAddress.city}</span> : null}</td>
-                    <td className="ao-td-hide-sm">{w?.fulfillment_type ? <Badge tone="info" plain>{typeLabel(w.fulfillment_type)}</Badge> : <span className="ao-muted">—</span>}</td>
-                    <td className="ao-td-hide-sm"><Badge tone={nextTone(w)}>{nextStep(w)}</Badge></td>
-                    <td className="ao-td-hide-sm">{o.assignment?.employeeId ? (o.assignment.isAssignedToMe ? tr('أنت', 'You') : o.assignment.employeeName) : <span className="ao-muted">{tr('غير مستلم', 'Unclaimed')}</span>}</td>
-                    <td className="ao-td-hide-sm"><Badge tone={paymentTone(o.displayFinancialStatus)}>{paymentLabel(o.displayFinancialStatus)}</Badge></td>
-                    <td className="ao-td-hide-sm ao-strong">{formatMoney(o.totalPriceSet?.shopMoney)}</td>
-                    <td className="ao-td-hide-sm"><Badge tone={sync.tone}>{sync.label}</Badge></td>
-                  </tr>
+                  <s-table-row key={o.id} clickDelegate={linkId}>
+                    <s-table-cell>
+                      <s-stack gap="none">
+                        <s-link id={linkId} onClick={() => open(o)}>{ltr(o.name)}</s-link>
+                        <s-text color="subdued">{formatDate(o.createdAt)}</s-text>
+                      </s-stack>
+                    </s-table-cell>
+                    <s-table-cell>{o.shippingAddress?.name || o.email || '—'}{o.shippingAddress?.city ? ` · ${o.shippingAddress.city}` : ''}</s-table-cell>
+                    <s-table-cell>
+                      <s-stack direction="inline" gap="small-100">
+                        {w?.ops_stage ? <Badge tone={opsStageTone(w.ops_stage)}>{opsStageLabel(w.ops_stage)}</Badge> : '—'}
+                        {w?.sla && ['at_risk', 'breached'].includes(w.sla.state) && <Badge tone={slaTone(w.sla.state)}>{slaLabel(w.sla.state)}</Badge>}
+                      </s-stack>
+                    </s-table-cell>
+                    <s-table-cell><Badge tone={nextTone(w)}>{nextStep(w)}</Badge></s-table-cell>
+                    <s-table-cell>{w?.fulfillment_type ? typeLabel(w.fulfillment_type) : '—'}</s-table-cell>
+                    <s-table-cell>{owner(o)}</s-table-cell>
+                    <s-table-cell><Badge tone={paymentTone(o.displayFinancialStatus)}>{paymentLabel(o.displayFinancialStatus)}</Badge></s-table-cell>
+                    <s-table-cell>{formatMoney(o.totalPriceSet?.shopMoney)}</s-table-cell>
+                    <s-table-cell><Badge tone={sync.tone}>{sync.label}</Badge></s-table-cell>
+                  </s-table-row>
                 );
               })}
-            </tbody>
-          </table>
+            </s-table-body>
+          </s-table>
         )}
-      </Card>
-      {orders && orders.length > 0 && (
-        <div className="ao-row ao-row--between" style={{ marginTop: '12px' }}>
-          <span className="ao-small ao-muted">{tr('صفحة', 'Page')} {page + 1}</span>
-          <div className="ao-row">
-            <Button icon="back" disabled={page === 0} onClick={() => load({ cursor: cursors[page - 1] || null, pageNo: page - 1 })}>{tr('السابق', 'Previous')}</Button>
-            <Button disabled={!pageInfo.hasNextPage} onClick={() => { const next = [...cursors]; next[page + 1] = pageInfo.endCursor; setCursors(next); load({ cursor: pageInfo.endCursor, pageNo: page + 1 }); }}>
-              {tr('التالي', 'Next')}<Icon name="chevron" size={18} className="ao-flip" />
-            </Button>
-          </div>
-        </div>
-      )}
+      </s-section>
+      {orders && orders.length > 0 && <Spread><Muted>{tr('صفحة', 'Page')} {page + 1}</Muted><s-box /></Spread>}
     </Page>
   );
 }

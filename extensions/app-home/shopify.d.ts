@@ -55,12 +55,6 @@ declare module './src/lib/i18n.js' {
 }
 
 //@ts-ignore
-declare module './src/ui/styles.js' {
-  const shopify: import('@shopify/ui-extensions/admin.app.home.render').Api;
-  const globalThis: { shopify: typeof shopify };
-}
-
-//@ts-ignore
 declare module './src/lib/api.js' {
   const shopify: import('@shopify/ui-extensions/admin.app.home.render').Api;
   const globalThis: { shopify: typeof shopify };
@@ -74,6 +68,12 @@ declare module './src/ui/kit.jsx' {
 
 //@ts-ignore
 declare module './src/ui/DeliveryPicker.jsx' {
+  const shopify: import('@shopify/ui-extensions/admin.app.home.render').Api;
+  const globalThis: { shopify: typeof shopify };
+}
+
+//@ts-ignore
+declare module './src/pages/ConfirmationPanel.jsx' {
   const shopify: import('@shopify/ui-extensions/admin.app.home.render').Api;
   const globalThis: { shopify: typeof shopify };
 }

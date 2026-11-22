@@ -54,10 +54,19 @@ const PAID_STATUSES = new Set(["PAID", "PARTIALLY_REFUNDED", "REFUNDED"]);
 
 const MANAGED_TAG_RE = /^(fulfillment_(pickup|bosta|gdl|express|vip_express)|delivery_date_\d{4}-\d{2}-\d{2}|route_[a-z0-9_]+|pickup_branch_[a-z0-9_]+)$/;
 
+// SQL equivalent of the engine's confirmationOf() for queues and views
+// (pre-009 rows derive their confirmation from the contact columns).
+const CONF_SQL = `(CASE WHEN w.confirmation_status IS NOT NULL THEN w.confirmation_status
+  WHEN w.contact_status = 'customer_confirmed' OR w.stage IN ('in_fulfillment', 'completed') THEN 'confirmed'
+  ELSE 'pending' END)`;
+
 const SETTINGS_DEFAULTS = {
   "sync.tags.mode": "preview",
   "sync.note.mode": "preview",
   "sync.pickup.mode": "preview",
+  // Local GDL / Express "Delivered" -> Shopify fulfillmentCreate. Preview records
+  // the outcome in the app only and shows the planned fulfillment.
+  "sync.delivery.mode": "preview",
   // Shopify delivery categories Shipday is assumed to import. Unverified until
   // the Shipday check; admins can change it in Settings.
   "shipday.import_categories": ["local"],
@@ -66,6 +75,10 @@ const SETTINGS_DEFAULTS = {
   // the "Picked up by customer" notice (not the shipping email). When on, it is
   // applied only to Shopify local-pickup fulfillment orders.
   "pickup.notify_on_collect": false,
+  // Operations (SOP Part 3): customer tags that mark VIP / B2B orders (D10)
+  // and the SLA working hours, Cairo time (D9). Friday = 5.
+  "ops.value_tags": { vip: "VIP", b2b: "B2B" },
+  "ops.hours": { start: "10:00", end: "22:00", closed_days: [5] },
 };
 
 const ORDER_GID = /^gid:\/\/shopify\/Order\/\d+$/;
@@ -243,6 +256,12 @@ export function createEngine(deps) {
     `).bind(shop, orderId).first();
   }
 
+  // A branch can be used for new operations only when the owner enabled it AND
+  // Shopify still reports the location as active (NULL = not re-synced yet).
+  function isOperational(branch) {
+    return Boolean(branch && Number(branch.pickup_enabled) === 1 && (branch.shopify_status == null || branch.shopify_status === "active"));
+  }
+
   async function loadBranch(db, shop, locationId) {
     if (!locationId) return null;
     return await db.prepare(`SELECT * FROM branch_settings WHERE shop_domain = ? AND location_id = ?`)
@@ -294,7 +313,7 @@ export function createEngine(deps) {
   const ORDER_DETAIL_QUERY = `#graphql
     query AlreyadaOrderDetail($id: ID!) {
       order(id: $id) {
-        id name createdAt updatedAt note tags email phone cancelledAt sourceName
+        id name createdAt updatedAt note tags email phone cancelledAt closed sourceName
         displayFinancialStatus displayFulfillmentStatus
         totalPriceSet { shopMoney { amount currencyCode } }
         shippingAddress { name address1 address2 city province provinceCode zip phone }
@@ -545,6 +564,111 @@ export function createEngine(deps) {
     return { mode: "live", fulfillmentId };
   }
 
+  // ---------------------------------------------------------------------------
+  // Local GDL / Express "Delivered": fulfill the Shopify order first.
+  // Shopify's own fulfillment orders are the source of truth, so a retry after a
+  // timeout re-reads them and never fulfills the same quantity twice.
+  // ---------------------------------------------------------------------------
+
+  const FULFILLABLE_FO = new Set(["OPEN", "IN_PROGRESS"]);
+  const BLOCKING_FO = { ON_HOLD: "on hold in Shopify", SCHEDULED: "scheduled for later in Shopify" };
+
+  function deliveryError(message, code, retryable = true) {
+    const error = new Error(message);
+    error.code = code;
+    error.retryable = retryable;
+    return error;
+  }
+
+  // Works out what is still fulfillable. Pure read: no Shopify writes.
+  async function planDeliveryFulfillment(env, shop, orderId) {
+    const order = await fetchOrder(env, shop, orderId);
+    if (!order) throw deliveryError("The order was not found in Shopify", "order_not_found", false);
+    if (order.cancelledAt) throw deliveryError("The order is cancelled in Shopify, so it cannot be fulfilled", "order_cancelled", false);
+    const fos = await fetchFulfillmentOrders(env, shop, orderId);
+    const blocking = fos.filter(fo => BLOCKING_FO[fo.status] && (fo.lineItems?.nodes || []).some(li => Number(li.remainingQuantity) > 0));
+    const lineItemsByFulfillmentOrder = [];
+    for (const fo of fos) {
+      if (!FULFILLABLE_FO.has(fo.status)) continue;
+      const items = (fo.lineItems?.nodes || [])
+        .filter(li => Number(li.remainingQuantity) > 0)
+        .map(li => ({ id: li.id, quantity: Number(li.remainingQuantity) }));
+      if (items.length) lineItemsByFulfillmentOrder.push({ fulfillmentOrderId: fo.id, fulfillmentOrderLineItems: items });
+    }
+    const existing = (order.fulfillments || []).filter(f => f.status === "SUCCESS");
+    if (!lineItemsByFulfillmentOrder.length && blocking.length) {
+      throw deliveryError(`Shopify cannot fulfill this order now: it is ${BLOCKING_FO[blocking[0].status]}. Release it in Shopify, then press Delivered again.`, "fulfillment_order_blocked");
+    }
+    if (order.closed && lineItemsByFulfillmentOrder.length) {
+      throw deliveryError("The order is closed (archived) in Shopify. Reopen it in Shopify before fulfilling.", "order_closed", false);
+    }
+    if (!lineItemsByFulfillmentOrder.length && !existing.length) {
+      throw deliveryError("Shopify has no fulfillable items on this order", "nothing_to_fulfill", false);
+    }
+    return {
+      order,
+      lineItemsByFulfillmentOrder,
+      alreadyFulfilled: lineItemsByFulfillmentOrder.length === 0,
+      existingFulfillmentId: existing[existing.length - 1]?.id || null,
+      partial: lineItemsByFulfillmentOrder.length > 0 && existing.length > 0,
+    };
+  }
+
+  // Returns { fulfillmentId, alreadyFulfilled, partial, shopifyStatus } or throws.
+  async function fulfillDelivery(env, shop, orderId, job) {
+    // Lease: refuse a second concurrent attempt for the same order.
+    const lease = await env.DB.prepare(`
+      UPDATE order_sync_jobs SET lock_until = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND (lock_until IS NULL OR lock_until < ?)
+    `).bind(new Date(Date.now() + 90000).toISOString(), job.id, nowIso()).run();
+    if (Number(lease.meta?.changes || 0) !== 1) {
+      throw deliveryError("Shopify fulfillment for this order is already in progress. Wait a moment and reload.", "in_progress");
+    }
+    try {
+      const plan = await planDeliveryFulfillment(env, shop, orderId);
+      let fulfillmentId = plan.existingFulfillmentId;
+      if (!plan.alreadyFulfilled) {
+        let res;
+        try {
+          res = await shopifyGraphQL(env, shop, `#graphql
+            mutation AlreyadaDeliveryFulfill($fulfillment: FulfillmentInput!) {
+              fulfillmentCreate(fulfillment: $fulfillment) {
+                fulfillment { id status }
+                userErrors { field message }
+              }
+            }
+          `, { fulfillment: {
+            // The app sends no customer message for deliveries (Shipday and the
+            // store's own notifications are unchanged).
+            notifyCustomer: false,
+            lineItemsByFulfillmentOrder: plan.lineItemsByFulfillmentOrder,
+          } });
+        } catch (error) {
+          // No confirmation: the request may or may not have succeeded. The next
+          // attempt re-reads Shopify's remaining quantities before writing again.
+          throw deliveryError(`Shopify did not confirm the fulfillment (${String(error?.message || error)}). Press Delivered again: the app checks Shopify first and will not fulfill twice.`, error?.code === "scope_missing" ? "scope_missing" : "shopify_unconfirmed");
+        }
+        const errs = userErrorsOf(res?.fulfillmentCreate);
+        if (errs.length) throw deliveryError(`Shopify refused the fulfillment: ${errs.join("; ")}`, "shopify_user_error");
+        fulfillmentId = res?.fulfillmentCreate?.fulfillment?.id || null;
+        if (!fulfillmentId) throw deliveryError("Shopify did not return a fulfillment. Press Delivered again to re-check.", "shopify_unconfirmed");
+      }
+      const after = await fetchOrder(env, shop, orderId);
+      const result = { fulfillmentId, alreadyFulfilled: plan.alreadyFulfilled, partial: plan.partial, shopifyStatus: after?.displayFulfillmentStatus || null, notifyCustomer: false };
+      await finishJob(env.DB, job, { status: "synced", applied_json: JSON.stringify(result), last_error: null, next_attempt_at: null, last_synced_at: nowIso(), lock_until: null });
+      return result;
+    } catch (error) {
+      await finishJob(env.DB, job, {
+        status: error?.code === "scope_missing" ? "blocked" : "failed",
+        attempts: Number(job.attempts || 0) + 1,
+        last_error: String(error?.message || error).slice(0, 500),
+        next_attempt_at: null, // retried by pressing Delivered again, never in the background
+        lock_until: null,
+      });
+      throw error;
+    }
+  }
+
   async function processJob(env, job) {
     try {
       if (job.channel === "shopify_tags") return await processTagJob(env, job);
@@ -568,6 +692,7 @@ export function createEngine(deps) {
     const due = await env.DB.prepare(`
       SELECT * FROM order_sync_jobs
       WHERE mode = 'live' AND status IN ('pending', 'failed')
+        AND COALESCE(desired_json, '') NOT LIKE '%"kind":"delivery"%'
         AND attempts < 10
         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
       ORDER BY updated_at ASC
@@ -578,6 +703,7 @@ export function createEngine(deps) {
       await processJob(env, job);
       processed++;
     }
+    try { await pollNewOrders(env); } catch (error) { console.error("Order poll error", String(error?.message || error).slice(0, 120)); }
     return processed;
   }
 
@@ -649,6 +775,8 @@ export function createEngine(deps) {
     await env.DB.prepare(`
       UPDATE sales_order_workflows SET order_name = ? WHERE shop_domain = ? AND shopify_order_id = ? AND (order_name IS NULL OR order_name <> ?)
     `).bind(order.name, shop, orderId, order.name).run();
+    // Fill order facts (created time, value segment, source) on known rows only.
+    if (await loadWorkflowRow(env.DB, shop, orderId)) await upsertNewOrder(env, shop, factsFromGraphql(order));
 
     const [workflow, contactLogs, assignment, booking, suggestedType, sync, scopes, modes] = await Promise.all([
       loadSalesWorkflow(env.DB, shop, orderId),
@@ -671,7 +799,8 @@ export function createEngine(deps) {
     try {
       const fos = await fetchFulfillmentOrders(env, shop, orderId);
       const pickupFo = fos.find(f => f.deliveryMethod?.methodType === "PICK_UP" && f.assignedLocation?.location?.id);
-      suggestedBranchId = pickupFo?.assignedLocation?.location?.id || null;
+      const candidate = pickupFo?.assignedLocation?.location?.id || null;
+      suggestedBranchId = candidate && isOperational(await loadBranch(env.DB, shop, candidate)) ? candidate : null;
     } catch { /* scope not granted yet */ }
 
     return json({
@@ -684,6 +813,7 @@ export function createEngine(deps) {
       branch: branch || null,
       suggestedType,
       suggestedBranchId,
+      operations: await operationsInfo(env, shop, orderId, workflow),
       activeTypes: ACTIVE_TYPES,
       tracking: trackingFromOrder(order),
       tags: {
@@ -822,6 +952,7 @@ export function createEngine(deps) {
       metadata: { reason, suggested },
     });
     const sync = await syncTags(env, shop, orderId);
+    await refreshOpsStage(env, shop, orderId, auth.employee.id, "fulfillment.type");
     return json({ success: true, message: "Fulfillment type saved", workflow: await loadSalesWorkflow(env.DB, shop, orderId), sync });
   }
 
@@ -893,7 +1024,7 @@ export function createEngine(deps) {
         const locationId = String(body.locationId || "");
         if (!LOCATION_GID.test(locationId)) return json({ success: false, error: "Choose a branch" }, 400);
         const branch = await loadBranch(env.DB, shop, locationId);
-        if (!branch || !branch.pickup_enabled) return json({ success: false, error: "This location is not enabled as a pickup branch in Settings" }, 400);
+        if (!isOperational(branch)) return json({ success: false, error: "This location is not enabled as a branch in Settings, or Shopify no longer lists it as active" }, 400);
         // Sales choose for their own orders; branch/warehouse staff and supervisors for any.
         if (!perms.has("orders.reassign") && !perms.has("pickup.manage") && !perms.has("orders.inventory_update")) {
           const denied = await ownsOrReassign(env, auth, perms, orderId);
@@ -908,6 +1039,9 @@ export function createEngine(deps) {
         // staff (no pickup.manage) and supervisors may confirm for any branch.
         if (!isCentralStaff(perms) && !branchAllowed(auth, perms, workflow.pickup_location_id)) {
           return forbidden("This order belongs to another branch");
+        }
+        if (!isOperational(await loadBranch(env.DB, shop, workflow.pickup_location_id))) {
+          return json({ success: false, error: "This branch is disabled in Settings or no longer active in Shopify. Choose another branch.", code: "branch_disabled" }, 409);
         }
         // 1) Verify availability at the selected Shopify Location (never assumed).
         // If Shopify already assigned the order to this branch, its units are already
@@ -1081,11 +1215,52 @@ export function createEngine(deps) {
           ? "Ready for driver. This order may be missing in Shipday: add it there and confirm."
           : "Ready for driver. Assign the driver in Shipday.";
         break;
-      case "mark_delivered":
+      case "mark_delivered": {
+        if (CALENDAR_TYPES.has(workflow.fulfillment_type)) {
+          // Local GDL / Express: Shopify is fulfilled first; the app shows Delivered
+          // only after Shopify confirms. POS never reaches this path (handover).
+          const live = (await getSetting(env.DB, shop, "sync.delivery.mode")) === "live";
+          const job = await upsertJob(env.DB, shop, orderId, "shopify_fulfillment", { kind: "delivery", type: workflow.fulfillment_type }, live ? "live" : "preview");
+          if (live) {
+            try {
+              extra.fulfillment = await fulfillDelivery(env, shop, orderId, job);
+            } catch (error) {
+              await logActivity(env.DB, {
+                shop, actorId: auth.employee.id, action: "fulfillment.delivery_sync_failed",
+                entityType: "shopify_order", entityId: orderId,
+                before: { status: workflow.fulfillment_status },
+                metadata: { code: error?.code || null, error: String(error?.message || error).slice(0, 500) },
+              });
+              return json({
+                success: false,
+                error: `Shopify fulfillment was not completed, so the order is not marked Delivered. ${String(error?.message || error)}`,
+                code: error?.code || "shopify_error", retryable: error?.retryable !== false,
+              }, error?.retryable === false ? 409 : 502);
+            }
+            fields.shopify_fulfillment_id = extra.fulfillment.fulfillmentId;
+            message = extra.fulfillment.alreadyFulfilled
+              ? "Delivered. Shopify already showed the order as fulfilled, so no new fulfillment was created."
+              : "Delivered and fulfilled in Shopify";
+          } else {
+            // Preview: read-only plan. Refuse only when Shopify could never fulfill it.
+            let plan = null;
+            try {
+              plan = await planDeliveryFulfillment(env, shop, orderId);
+            } catch (error) {
+              if (error?.retryable === false) return json({ success: false, error: String(error.message), code: error.code }, 409);
+            }
+            await finishJob(env.DB, job, { status: "preview", preview_json: JSON.stringify({ action: "fulfillmentCreate", notifyCustomer: false, lineItemsByFulfillmentOrder: plan?.lineItemsByFulfillmentOrder || null, alreadyFulfilled: plan?.alreadyFulfilled ?? null }), last_error: null });
+            extra.fulfillment = { mode: "preview" };
+            extra.notice = "Preview mode: the delivery is recorded in the app only. The Shopify order was NOT fulfilled.";
+            message = "Marked as delivered (app only, preview)";
+          }
+        } else {
+          message = "Marked as delivered";
+        }
         nextStatus = workflow.fulfillment_type === "bosta" ? "bosta_delivered" : typedStatus(workflow.fulfillment_type, "delivered");
         fields.stage = "completed";
-        message = "Marked as delivered";
         break;
+      }
       case "mark_failed":
         nextStatus = typedStatus(workflow.fulfillment_type, "failed");
         message = "Marked as failed delivery";
@@ -1126,6 +1301,7 @@ export function createEngine(deps) {
 
     const tagAffecting = ["set_branch", "cancel_booking", "set_window", "handover", "mark_delivered"].includes(action);
     const sync = tagAffecting ? await syncTags(env, shop, orderId) : null;
+    await refreshOpsStage(env, shop, orderId, auth.employee.id, `fulfillment.${action}`);
     return json({ success: true, message, workflow: await loadSalesWorkflow(env.DB, shop, orderId), result: extra, sync });
   }
 
@@ -1265,6 +1441,12 @@ export function createEngine(deps) {
     if (workflow.stock_status !== "available") {
       return json({ success: false, error: "The warehouse must confirm stock before a delivery date can be booked", code: "stock_not_confirmed" }, 409);
     }
+    if (!isConfirmed(workflow)) {
+      return json({ success: false, error: "Confirm the order with the customer before booking a delivery date", code: "not_confirmed" }, 409);
+    }
+    if (Number(workflow.cancel_risk) === 1) {
+      return json({ success: false, error: "A cancellation risk is waiting for a supervisor decision", code: "cancel_risk" }, 409);
+    }
     if (!Number.isInteger(areaId) || !Number.isInteger(slotId)) return json({ success: false, error: "Choose an area and a time slot" }, 400);
     if (!validIsoDate(date) || date < today || date > addDays(today, 60)) return json({ success: false, error: "Choose a date from today up to 60 days ahead" }, 400);
 
@@ -1355,6 +1537,7 @@ export function createEngine(deps) {
       after: { date, route: slot.code, slot: slotId, area: areaId, type: bookingType },
     });
     const sync = await syncTags(env, shop, orderId);
+    await refreshOpsStage(env, shop, orderId, auth.employee.id, isReschedule ? "fulfillment.reschedule" : "fulfillment.book");
     return json({ success: true, message: isReschedule ? "Delivery rescheduled" : "Delivery booked", workflow: await loadSalesWorkflow(env.DB, shop, orderId), booking, sync });
   }
 
@@ -1409,6 +1592,7 @@ export function createEngine(deps) {
     const orderId = String(url.searchParams.get("orderId") || "");
     const locationId = String(url.searchParams.get("locationId") || "");
     if (!ORDER_GID.test(orderId) || !LOCATION_GID.test(locationId)) return json({ success: false, error: "orderId and locationId are required" }, 400);
+    if (!isOperational(await loadBranch(env.DB, shop, locationId))) return json({ success: false, error: "This location is not an enabled branch", code: "branch_disabled" }, 409);
     const order = await fetchOrder(env, shop, orderId);
     const items = [];
     for (const line of order?.lineItems?.nodes || []) {
@@ -1443,9 +1627,9 @@ export function createEngine(deps) {
 
   async function handleBranches(env, auth, perms) {
     if (!perms.has("orders.view")) return forbidden();
-    const rows = await env.DB.prepare(`SELECT location_id, location_name, slug, pickup_enabled FROM branch_settings WHERE shop_domain = ? ORDER BY location_name`)
+    const rows = await env.DB.prepare(`SELECT location_id, location_name, slug, pickup_enabled, shopify_status, last_synced_at FROM branch_settings WHERE shop_domain = ? ORDER BY location_name`)
       .bind(auth.employee.shop_domain).all();
-    return json({ success: true, branches: rows.results || [] });
+    return json({ success: true, branches: (rows.results || []).map(b => ({ ...b, operational: isOperational(b) })) });
   }
 
   // ---------------------------------------------------------------------------
@@ -1526,6 +1710,9 @@ export function createEngine(deps) {
       SELECT w.shopify_order_id, w.order_name, w.stage, w.contact_status, w.callback_at, w.fulfillment_type,
              w.fulfillment_status, w.stock_status, w.pickup_location_id, w.shipday_action,
              w.shipday_action_done_at, w.updated_at, oa.assigned_employee_id,
+             w.confirmation_status, w.contact_attempts, w.order_created_at, w.created_at, w.order_value_segment, w.order_source,
+             w.next_contact_at, w.cancel_risk, w.cancel_risk_reason, w.ops_stage,
+             (SELECT MIN(l.created_at) FROM sales_contact_logs l WHERE l.shop_domain = w.shop_domain AND l.shopify_order_id = w.shopify_order_id AND l.purpose = 'confirmation') AS first_confirmation_at,
              COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS owner_name,
              b.delivery_date, s.start_time AS slot_start, s.end_time AS slot_end, r.code AS route_code,
              bs.location_name AS branch_name
@@ -1541,6 +1728,19 @@ export function createEngine(deps) {
     const today = cairoDate();
     const isSupervisor = perms.has("orders.reassign");
 
+    // Order Confirmation Desk (SOP §6 stage 2): my orders and unclaimed ones,
+    // oldest first; data-missing orders separately.
+    const openConf = `AND w.stage NOT IN ('cancelled','completed') AND w.shopify_cancelled_at IS NULL AND w.cancel_risk = 0`;
+    if (perms.has("orders.confirm")) {
+      sections.push({ key: "confirm_queue", items: await withSla(env, shop, await queue(env.DB, `${base} AND (oa.assigned_employee_id = ? OR oa.assigned_employee_id IS NULL) AND ${CONF_SQL} = 'pending' ${openConf} ORDER BY COALESCE(w.next_contact_at, w.order_created_at, w.created_at)`, [shop, me])) });
+      sections.push({ key: "confirm_data_missing", items: await withSla(env, shop, await queue(env.DB, `${base} AND (oa.assigned_employee_id = ? OR oa.assigned_employee_id IS NULL) AND ${CONF_SQL} = 'data_missing' ${openConf} ORDER BY w.updated_at`, [shop, me])) });
+    }
+    if (isSupervisor) {
+      sections.push({ key: "cancel_risk", items: await withSla(env, shop, await queue(env.DB, `${base} AND w.cancel_risk = 1 AND w.stage <> 'cancelled' ORDER BY w.cancel_risk_at`, [shop])) });
+      sections.push({ key: "confirm_not_reached", items: await withSla(env, shop, await queue(env.DB, `${base} AND ${CONF_SQL} = 'not_reached' ${openConf} ORDER BY w.updated_at`, [shop])) });
+      const pendingAll = await withSla(env, shop, await queue(env.DB, `${base} AND ${CONF_SQL} IN ('pending','data_missing') ${openConf} ORDER BY COALESCE(w.order_created_at, w.created_at)`, [shop]));
+      sections.push({ key: "confirm_escalated", items: pendingAll.filter(i => i.sla?.escalated) });
+    }
     // Warehouse: new Shopify orders (GDL/Express) waiting for stock confirmation.
     // These may not have a workflow row yet, so they come from Shopify.
     if (perms.has("orders.inventory_update") || isSupervisor) {
@@ -1644,8 +1844,12 @@ export function createEngine(deps) {
     "sync.tags.mode": v => ["preview", "live"].includes(v),
     "sync.note.mode": v => ["preview", "live"].includes(v),
     "sync.pickup.mode": v => ["preview", "live"].includes(v),
+    "sync.delivery.mode": v => ["preview", "live"].includes(v),
     "shipday.import_categories": v => Array.isArray(v) && v.every(x => typeof x === "string" && x.length < 30),
     "pickup.notify_on_collect": v => typeof v === "boolean",
+    "ops.value_tags": v => v && typeof v === "object" && ["vip", "b2b"].every(k => typeof v[k] === "string" && v[k].length <= 40),
+    "ops.hours": v => v && /^([01]\d|2[0-3]):[0-5]\d$/.test(v.start) && /^([01]\d|2[0-3]):[0-5]\d$/.test(v.end) && v.start < v.end
+      && Array.isArray(v.closed_days) && v.closed_days.every(d => Number.isInteger(d) && d >= 0 && d <= 6) && v.closed_days.length < 7,
   };
 
   async function handleSettingsGet(env, auth, perms) {
@@ -1655,7 +1859,7 @@ export function createEngine(deps) {
     for (const key of Object.keys(SETTABLE)) settings[key] = await getSetting(env.DB, shop, key);
     const [rates, branches, health, report, scopes] = await Promise.all([
       env.DB.prepare(`SELECT rate_key, rate_title, rate_code, rate_source, delivery_category, order_count, last_seen_at, fulfillment_type FROM shipping_rate_mappings WHERE shop_domain = ? ORDER BY fulfillment_type IS NOT NULL, order_count DESC`).bind(shop).all(),
-      env.DB.prepare(`SELECT location_id, location_name, slug, pickup_enabled FROM branch_settings WHERE shop_domain = ? ORDER BY location_name`).bind(shop).all(),
+      env.DB.prepare(`SELECT location_id, location_name, slug, pickup_enabled, shopify_status, last_synced_at FROM branch_settings WHERE shop_domain = ? ORDER BY location_name`).bind(shop).all(),
       env.DB.prepare(`SELECT j.channel, j.status, j.attempts, j.last_error, j.updated_at, j.shopify_order_id, w.order_name FROM order_sync_jobs j LEFT JOIN sales_order_workflows w ON w.shop_domain = j.shop_domain AND w.shopify_order_id = j.shopify_order_id WHERE j.shop_domain = ? AND j.status IN ('failed','blocked','conflict') ORDER BY j.updated_at DESC LIMIT 50`).bind(shop).all(),
       getSetting(env.DB, shop, "integration.report"),
       grantedScopes(env.DB, shop),
@@ -1684,6 +1888,7 @@ export function createEngine(deps) {
         UPDATE order_sync_jobs SET mode = ?, status = CASE WHEN status IN ('preview','failed','blocked') THEN 'pending' ELSE status END,
           attempts = 0, next_attempt_at = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE shop_domain = ? AND channel = ? AND status IN ('preview','failed','blocked','pending')
+          AND COALESCE(desired_json, '') NOT LIKE '%"kind":"delivery"%'
       `).bind(body.value, shop, channel).run();
       requeued = Number(res.meta?.changes || 0);
     }
@@ -1780,29 +1985,58 @@ export function createEngine(deps) {
     return json({ success: true, message: "Mapping saved" });
   }
 
+  // Sync Shopify Locations into branch_settings (idempotent, matched by Location GID).
+  // Never enables anything: new locations arrive disabled, existing choices are kept,
+  // and locations Shopify no longer returns are marked 'missing', never deleted.
   async function handleBranchesRefresh(env, auth, perms) {
     if (!perms.has("integrations.manage")) return forbidden();
     const shop = auth.employee.shop_domain;
-    const data = await shopifyGraphQL(env, shop, `#graphql
-      query AlreyadaLocations { locations(first: 100) { nodes { id name isActive } } }
-    `);
-    const used = new Set(((await env.DB.prepare(`SELECT slug FROM branch_settings WHERE shop_domain = ?`).bind(shop).all()).results || []).map(r => r.slug));
-    let added = 0;
-    for (const loc of data?.locations?.nodes || []) {
-      if (!loc.isActive) continue;
-      const exists = await env.DB.prepare(`SELECT 1 FROM branch_settings WHERE shop_domain = ? AND location_id = ?`).bind(shop, loc.id).first();
-      if (exists) {
-        await env.DB.prepare(`UPDATE branch_settings SET location_name = ? WHERE shop_domain = ? AND location_id = ?`).bind(loc.name, shop, loc.id).run();
+    const locations = [];
+    let after = null;
+    for (let page = 0; page < 10; page++) {
+      const data = await shopifyGraphQL(env, shop, `#graphql
+        query AlreyadaLocations($after: String) {
+          locations(first: 100, after: $after, includeInactive: true, includeLegacy: false) {
+            nodes { id name isActive }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      `, { after });
+      for (const loc of data?.locations?.nodes || []) if (LOCATION_GID.test(String(loc?.id || ""))) locations.push(loc);
+      if (!data?.locations?.pageInfo?.hasNextPage) break;
+      after = data.locations.pageInfo.endCursor;
+    }
+    const existing = new Map(((await env.DB.prepare(`SELECT location_id, slug FROM branch_settings WHERE shop_domain = ?`).bind(shop).all()).results || []).map(r => [r.location_id, r]));
+    const used = new Set(Array.from(existing.values()).map(r => r.slug));
+    const now = nowIso();
+    const seen = new Set();
+    const summary = { found: locations.length, added: 0, updated: 0, missing: 0 };
+    for (const loc of locations) {
+      seen.add(loc.id);
+      const status = loc.isActive ? "active" : "inactive";
+      if (existing.has(loc.id)) {
+        // The GID is the identity; the name is display only. pickup_enabled and slug are kept.
+        await env.DB.prepare(`UPDATE branch_settings SET location_name = ?, shopify_status = ?, last_synced_at = ? WHERE shop_domain = ? AND location_id = ?`)
+          .bind(loc.name, status, now, shop, loc.id).run();
+        summary.updated++;
         continue;
       }
-      let slug = slugify(loc.name) || `branch_${loc.id.split("/").pop()}`;
-      while (used.has(slug)) slug = `${slug}_${loc.id.split("/").pop()}`.slice(0, 30);
+      const numeric = loc.id.split("/").pop();
+      let slug = slugify(loc.name) || `branch_${numeric}`;
+      while (used.has(slug)) slug = `${slug}_${numeric}`.slice(0, 30);
       used.add(slug);
-      await env.DB.prepare(`INSERT INTO branch_settings (shop_domain, location_id, location_name, slug, pickup_enabled, updated_by_employee_id) VALUES (?, ?, ?, ?, 0, ?)`)
-        .bind(shop, loc.id, loc.name, slug, auth.employee.id).run();
-      added++;
+      await env.DB.prepare(`INSERT INTO branch_settings (shop_domain, location_id, location_name, slug, pickup_enabled, updated_by_employee_id, shopify_status, last_synced_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)`)
+        .bind(shop, loc.id, loc.name, slug, auth.employee.id, status, now).run();
+      summary.added++;
     }
-    return json({ success: true, message: `Locations refreshed (${added} new)` });
+    for (const id of existing.keys()) {
+      if (seen.has(id)) continue;
+      await env.DB.prepare(`UPDATE branch_settings SET shopify_status = 'missing', last_synced_at = ? WHERE shop_domain = ? AND location_id = ?`)
+        .bind(now, shop, id).run();
+      summary.missing++;
+    }
+    await logActivity(env.DB, { shop, actorId: auth.employee.id, action: "settings.locations_sync", entityType: "location", entityId: null, after: summary });
+    return json({ success: true, message: `Shopify locations synced: ${summary.found} found, ${summary.added} new (disabled), ${summary.missing} no longer in Shopify`, summary });
   }
 
   async function handleBranchSave(env, auth, perms, body) {
@@ -1811,6 +2045,11 @@ export function createEngine(deps) {
     const locationId = String(body.locationId || "");
     const slug = slugify(body.slug);
     if (!LOCATION_GID.test(locationId) || !slug) return json({ success: false, error: "A location and a slug (letters, numbers, _) are required" }, 400);
+    const current = await loadBranch(env.DB, shop, locationId);
+    if (!current) return json({ success: false, error: "Location not found. Sync Shopify locations first." }, 404);
+    if (body.pickupEnabled && current.shopify_status && current.shopify_status !== "active") {
+      return json({ success: false, error: "This location is not active in Shopify, so it cannot be enabled" }, 409);
+    }
     try {
       const res = await env.DB.prepare(`
         UPDATE branch_settings SET slug = ?, pickup_enabled = ?, updated_by_employee_id = ?, updated_at = CURRENT_TIMESTAMP
@@ -1840,6 +2079,9 @@ export function createEngine(deps) {
     const job = await env.DB.prepare(`SELECT * FROM order_sync_jobs WHERE shop_domain = ? AND shopify_order_id = ? AND channel = ?`).bind(shop, orderId, channel).first();
     if (!job) return json({ success: false, error: "Nothing to retry" }, 404);
     if (job.status === "conflict") return json({ success: false, error: "Resolve the note conflict from the order instead" }, 409);
+    if (String(job.desired_json || "").includes('"kind":"delivery"')) {
+      return json({ success: false, error: "Retry a delivery from the order: press Delivered again (the app checks Shopify first)" }, 409);
+    }
     await env.DB.prepare(`UPDATE order_sync_jobs SET status = 'pending', attempts = 0, next_attempt_at = NULL WHERE id = ?`).bind(job.id).run();
     const result = await processJob(env, { ...job, status: "pending", attempts: 0 });
     return json({ success: true, message: "Retried", result });
@@ -1856,6 +2098,11 @@ export function createEngine(deps) {
     express: { where: "w.fulfillment_type = 'express' AND w.stage NOT IN ('completed','cancelled')" },
     dispatch: { where: "w.fulfillment_status IN ('gdl_booked','express_scheduled','express_ready')" },
     shipday: { where: "w.shipday_action IS NOT NULL AND w.shipday_action_done_at IS NULL AND w.stage NOT IN ('cancelled','completed')" },
+    // Operations Phase 1
+    confirm: { where: `${CONF_SQL} IN ('pending','data_missing') AND w.stage NOT IN ('completed','cancelled') AND w.shopify_cancelled_at IS NULL AND w.cancel_risk = 0`, order: "COALESCE(w.order_created_at, w.created_at)" },
+    not_reached: { where: `${CONF_SQL} = 'not_reached' AND w.stage NOT IN ('completed','cancelled')` },
+    cancel_risk: { where: "w.cancel_risk = 1 AND w.stage <> 'cancelled'", order: "w.cancel_risk_at" },
+    high_value: { where: "w.order_value_segment IN ('gt50k','vip','b2b') AND w.stage NOT IN ('completed','cancelled')" },
     // Isolated legacy flows (not selectable for new orders)
     contact: { where: "w.stage IN ('ready_to_contact','needs_modification')" },
     fulfillment: { where: "w.stage = 'awaiting_shipping_method'" },
@@ -1887,8 +2134,10 @@ export function createEngine(deps) {
     const placeholders = orderIds.map(() => "?").join(",");
     const rows = await db.prepare(`
       SELECT shopify_order_id, stage, stock_status, contact_status, callback_at, fulfillment_type, fulfillment_status, pickup_location_id,
-             scheduled_date, scheduled_window, shipday_action, shipday_action_done_at, contact_attempts
-      FROM sales_order_workflows WHERE shop_domain = ? AND shopify_order_id IN (${placeholders})
+             scheduled_date, scheduled_window, shipday_action, shipday_action_done_at, contact_attempts,
+             confirmation_status, ops_stage, cancel_risk, order_value_segment, order_source, order_created_at, created_at, next_contact_at,
+             (SELECT MIN(l.created_at) FROM sales_contact_logs l WHERE l.shop_domain = w.shop_domain AND l.shopify_order_id = w.shopify_order_id AND l.purpose = 'confirmation') AS first_confirmation_at
+      FROM sales_order_workflows w WHERE shop_domain = ? AND shopify_order_id IN (${placeholders})
     `).bind(shop, ...orderIds).all();
     const syncRows = await db.prepare(`
       SELECT shopify_order_id, channel, status, mode FROM order_sync_jobs WHERE shop_domain = ? AND shopify_order_id IN (${placeholders})
@@ -1898,7 +2147,502 @@ export function createEngine(deps) {
       if (!sync.has(row.shopify_order_id)) sync.set(row.shopify_order_id, []);
       sync.get(row.shopify_order_id).push({ channel: row.channel, status: row.status, mode: row.mode });
     }
-    return new Map((rows.results || []).map(r => [r.shopify_order_id, { ...r, sync: sync.get(r.shopify_order_id) || [] }]));
+    const hours = await getSetting(db, shop, "ops.hours");
+    return new Map((rows.results || []).map(r => [r.shopify_order_id, {
+      ...r, sync: sync.get(r.shopify_order_id) || [],
+      confirmation: confirmationOf(r), ops_stage: r.ops_stage || deriveOpsStage(r), sla: confirmationSla(r, hours),
+    }]));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Operations Phase 1: order intake, confirmation, SOP stage, SLA, cancel risk
+  // (SOP Part 3 §6 stages 1-2, §8 SLA, §9 contact sequence, §10 Retention rule)
+  // ---------------------------------------------------------------------------
+
+  const CHECKLIST_KEYS = ["customer", "phone", "address", "items", "price", "payment", "delivery_expectation", "notes", "ready_to_receive"];
+  const MISSING_FIELDS = ["phone", "address", "product", "recipient", "payment_note"];
+  const ORDER_SOURCES = ["website", "pos", "branch", "whatsapp", "hotline", "sales", "other"];
+  const CONFIRM_OUTCOMES = {
+    confirmed: { log: "customer_confirmed", contact: "customer_confirmed" },
+    not_reached: { log: "no_answer", contact: "no_answer" },
+    data_missing: { log: "needs_modification", contact: "needs_modification" },
+    callback: { log: "callback", contact: "callback" },
+    changed_mind: { log: "customer_cancelled", contact: null },
+  };
+
+  // Existing (pre-009) rows have no confirmation_status: derive it from the
+  // contact columns so no data migration is needed.
+  function confirmationOf(w) {
+    if (!w) return "pending";
+    if (w.confirmation_status) return w.confirmation_status;
+    if (w.contact_status === "customer_confirmed" || ["in_fulfillment", "completed"].includes(w.stage)) return "confirmed";
+    return "pending";
+  }
+  const isConfirmed = w => ["confirmed", "not_required"].includes(confirmationOf(w));
+
+  // One place that maps the existing workflow columns to the SOP stage.
+  function deriveOpsStage(w) {
+    if (!w) return "created";
+    if (w.stage === "cancelled") return "cancelled";
+    if (Number(w.cancel_risk) === 1) return "cancel_risk";
+    const st = String(w.fulfillment_status || "");
+    if (/_delivered$/.test(st) || st === "pickup_collected") return "delivered";
+    if (/_failed$/.test(st)) return "failed";
+    if (st === "bosta_returned") return "returned";
+    if (w.stage === "completed") return "closed";
+    if (["gdl_booked", "express_scheduled", "express_ready", "bosta_shipped", "vip_scheduled", "vip_packed", "vip_ready"].includes(st)) return "scheduled";
+    if (st === "pickup_ready") return "ready";
+    if (!isConfirmed(w)) {
+      return Number(w.contact_attempts || 0) > 0 || confirmationOf(w) !== "pending" ? "confirmation" : "created";
+    }
+    if (w.fulfillment_type === "pickup") return st === "pickup_preparing" ? "preparing" : "confirmed";
+    return w.stock_status === "available" ? "ready" : "confirmed";
+  }
+
+  async function refreshOpsStage(env, shop, orderId, actorId = null, reason = null) {
+    const w = await loadWorkflowRow(env.DB, shop, orderId);
+    if (!w) return null;
+    const next = deriveOpsStage(w);
+    if (w.ops_stage === next) return next;
+    const res = await env.DB.prepare(`
+      UPDATE sales_order_workflows SET ops_stage = ? WHERE id = ? AND COALESCE(ops_stage, '') = COALESCE(?, '')
+    `).bind(next, w.id, w.ops_stage).run();
+    if (Number(res.meta?.changes || 0) === 1) {
+      await env.DB.prepare(`
+        INSERT INTO order_stage_events (shop_domain, shopify_order_id, from_stage, to_stage, employee_id, reason)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).bind(shop, orderId, w.ops_stage || null, next, actorId, reason ? String(reason).slice(0, 200) : null).run();
+    }
+    return next;
+  }
+
+  // ---- Working-hours SLA clock (decision D9: 10:00-22:00 Cairo) -------------
+  const toMinutes = hhmm => { const [h, m] = String(hhmm || "0:0").split(":").map(Number); return h * 60 + m; };
+  function cairoOffsetMinutes(date) {
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+      timeZone: "Africa/Cairo", hour12: false, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+    }).formatToParts(date).map(x => [x.type, x.value]));
+    const asUtc = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second);
+    return Math.round((asUtc - date.getTime()) / 60000);
+  }
+  function cairoLocal(ms) {
+    const off = cairoOffsetMinutes(new Date(ms));
+    const d = new Date(ms + off * 60000);
+    return { y: d.getUTCFullYear(), m: d.getUTCMonth(), d: d.getUTCDate(), dow: d.getUTCDay(), min: d.getUTCHours() * 60 + d.getUTCMinutes() };
+  }
+  function cairoToUtc(y, m, d, minutes) {
+    const naive = Date.UTC(y, m, d, 0, minutes);
+    const off = cairoOffsetMinutes(new Date(naive - 120 * 60000));
+    return naive - off * 60000;
+  }
+  function workingDeadline(startMs, minutes, hours) {
+    const s = toMinutes(hours.start), e = toMinutes(hours.end);
+    const closed = new Set(hours.closed_days || []);
+    let t = startMs;
+    let remaining = minutes;
+    for (let guard = 0; guard < 40; guard++) {
+      const L = cairoLocal(t);
+      if (closed.has(L.dow) || L.min >= e) { t = cairoToUtc(L.y, L.m, L.d + 1, s); continue; }
+      if (L.min < s) { t = cairoToUtc(L.y, L.m, L.d, s); continue; }
+      const available = e - L.min;
+      if (remaining <= available) return t + remaining * 60000;
+      remaining -= available;
+      t = cairoToUtc(L.y, L.m, L.d + 1, s);
+    }
+    return t;
+  }
+  // "Same day" = end of the working day in which the clock starts.
+  function endOfWorkingDay(startMs, hours) {
+    const open = workingDeadline(startMs, 0, hours);
+    const L = cairoLocal(open);
+    return cairoToUtc(L.y, L.m, L.d, toMinutes(hours.end));
+  }
+  const dbTime = v => (v ? Date.parse(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(v) ? `${v.replace(" ", "T")}Z` : v) : NaN);
+
+  // Order Confirmation SLA (SOP §8): first action 30 min, target same day,
+  // Shift Manager after 2 hours without confirmation, "not reached" after 24 hours.
+  function confirmationSla(row, hours, nowMs = Date.now()) {
+    const created = dbTime(row.order_created_at) || dbTime(row.created_at);
+    if (!Number.isFinite(created)) return null;
+    const conf = confirmationOf(row);
+    const firstActionDue = workingDeadline(created, 30, hours);
+    const targetDue = endOfWorkingDay(created, hours);
+    const escalateAt = workingDeadline(created, 120, hours);
+    const firstActionAt = dbTime(row.first_confirmation_at);
+    const priority = ["gt50k", "vip", "b2b"].includes(row.order_value_segment) ? "P1" : "P2";
+    let state;
+    if (["confirmed", "not_required"].includes(conf)) state = "done";
+    else if (!Number.isFinite(firstActionAt)) state = nowMs > firstActionDue ? "breached" : nowMs > firstActionDue - 10 * 60000 ? "at_risk" : "on_time";
+    else state = nowMs > targetDue ? "breached" : nowMs > targetDue - 60 * 60000 ? "at_risk" : "on_time";
+    const iso = v => (Number.isFinite(v) ? new Date(v).toISOString() : null);
+    return {
+      priority, state,
+      escalated: !["confirmed", "not_required"].includes(conf) && nowMs > escalateAt,
+      notReachedDue: iso(created + 24 * 3600000),
+      firstActionDue: iso(firstActionDue), firstActionAt: iso(firstActionAt), targetDue: iso(targetDue), escalateAt: iso(escalateAt),
+    };
+  }
+
+  // ---- Order facts: value segment and source (decision D10) -----------------
+  function valueSegment(total, tags, valueTags) {
+    const set = new Set((tags || []).map(t => String(t).trim().toLowerCase()));
+    if (valueTags?.vip && set.has(String(valueTags.vip).toLowerCase())) return "vip";
+    if (valueTags?.b2b && set.has(String(valueTags.b2b).toLowerCase())) return "b2b";
+    const n = Number(total);
+    if (!Number.isFinite(n)) return null;
+    return n > 50000 ? "gt50k" : n >= 25000 ? "25k_50k" : "lt25k";
+  }
+  function sourceOf(sourceName) {
+    const s = String(sourceName || "").toLowerCase();
+    if (s === "web" || s === "shopify") return "website";
+    if (s === "pos") return "pos";
+    if (s === "shopify_draft_order") return "sales";
+    return s ? "other" : null;
+  }
+
+  // Creates the workflow row for a new Shopify order (webhook or poll), or
+  // refreshes its facts. Never overrides what an employee already set.
+  async function upsertNewOrder(env, shop, o) {
+    if (!ORDER_GID.test(String(o.id || ""))) return null;
+    const valueTags = await getSetting(env.DB, shop, "ops.value_tags");
+    const segment = valueSegment(o.total, o.tags, valueTags);
+    const source = sourceOf(o.sourceName);
+    const cancelledAt = o.cancelledAt || null;
+    const createdIso = o.createdAt ? new Date(o.createdAt).toISOString() : null;
+    if (!cancelledAt) {
+      const confirmation = source === "pos" && o.fulfilled ? "not_required" : "pending";
+      const ins = await env.DB.prepare(`
+        INSERT OR IGNORE INTO sales_order_workflows
+          (shop_domain, shopify_order_id, order_name, stage, ops_stage, confirmation_status,
+           order_created_at, order_total, order_currency, order_value_segment, order_source)
+        VALUES (?, ?, ?, 'stock_check', 'created', ?, ?, ?, ?, ?, ?)
+      `).bind(shop, o.id, o.name || null, confirmation, createdIso, Number.isFinite(Number(o.total)) ? Number(o.total) : null, o.currency || null, segment, source).run();
+      if (Number(ins.meta?.changes || 0) === 1) {
+        await env.DB.prepare(`
+          INSERT INTO order_stage_events (shop_domain, shopify_order_id, from_stage, to_stage, reason) VALUES (?, ?, NULL, 'created', 'shopify_order_created')
+        `).bind(shop, o.id).run();
+        return "created";
+      }
+    }
+    const before = await loadWorkflowRow(env.DB, shop, o.id);
+    if (!before) return null;
+    await env.DB.prepare(`
+      UPDATE sales_order_workflows SET
+        order_name = COALESCE(order_name, ?),
+        order_created_at = COALESCE(order_created_at, ?),
+        order_total = COALESCE(?, order_total),
+        order_currency = COALESCE(?, order_currency),
+        order_value_segment = COALESCE(?, order_value_segment),
+        order_source = COALESCE(order_source, ?),
+        shopify_cancelled_at = COALESCE(?, shopify_cancelled_at)
+      WHERE id = ?
+    `).bind(o.name || null, createdIso, Number.isFinite(Number(o.total)) ? Number(o.total) : null, o.currency || null, segment, source, cancelledAt, before.id).run();
+    if (cancelledAt && !before.shopify_cancelled_at) {
+      await logActivity(env.DB, { shop, actorId: null, action: "order.shopify_cancelled", entityType: "shopify_order", entityId: o.id, after: { cancelled_at: cancelledAt } });
+    }
+    return "updated";
+  }
+
+  function factsFromGraphql(order) {
+    return {
+      id: order.id, name: order.name, createdAt: order.createdAt,
+      total: order.totalPriceSet?.shopMoney?.amount, currency: order.totalPriceSet?.shopMoney?.currencyCode,
+      sourceName: order.sourceName, tags: order.tags || [], cancelledAt: order.cancelledAt || null,
+      fulfilled: order.displayFulfillmentStatus === "FULFILLED",
+    };
+  }
+
+  // REST webhook payload -> the same facts. Customer data is not stored.
+  function factsFromWebhook(p) {
+    const tags = [...String(p.tags || "").split(","), ...String(p.customer?.tags || "").split(",")].map(t => t.trim()).filter(Boolean);
+    return {
+      id: p.admin_graphql_api_id || (p.id ? `gid://shopify/Order/${p.id}` : null),
+      name: p.name, createdAt: p.created_at, total: p.current_total_price ?? p.total_price, currency: p.currency,
+      sourceName: p.source_name, tags, cancelledAt: p.cancelled_at || null, fulfilled: p.fulfillment_status === "fulfilled",
+    };
+  }
+
+  // Shopify orders/create, orders/updated, orders/cancelled (HMAC verified by index.js).
+  async function handleOrderWebhook(env, shop, topic, webhookId, payload) {
+    if (!["orders/create", "orders/updated", "orders/cancelled"].includes(topic)) return json({ success: true, ignored: true });
+    const facts = factsFromWebhook(payload || {});
+    if (!facts.id) return json({ success: false, error: "No order id" }, 400);
+    if (webhookId) {
+      const seen = await env.DB.prepare(`
+        INSERT OR IGNORE INTO webhook_events (shop_domain, webhook_id, topic, shopify_order_id) VALUES (?, ?, ?, ?)
+      `).bind(shop, String(webhookId).slice(0, 120), topic, facts.id).run();
+      if (Number(seen.meta?.changes || 0) === 0) return json({ success: true, duplicate: true });
+    }
+    // orders/updated only refreshes rows the app already knows about.
+    if (topic === "orders/updated" && !(await loadWorkflowRow(env.DB, shop, facts.id))) return json({ success: true, ignored: true });
+    const result = await upsertNewOrder(env, shop, facts);
+    if (result) await refreshOpsStage(env, shop, facts.id, null, topic);
+    return json({ success: true, result });
+  }
+
+  // Safety net for missed webhooks (decision D5): every cron run reads orders
+  // created since the last cursor. The first run looks back 24 hours.
+  async function pollNewOrders(env) {
+    const shops = await env.DB.prepare(`SELECT shop_domain FROM shopify_tokens`).all();
+    let found = 0;
+    for (const { shop_domain: shop } of shops.results || []) {
+      try {
+        const cursor = (await getSetting(env.DB, shop, "ops.order_poll_cursor")) || new Date(Date.now() - 24 * 3600000).toISOString();
+        const data = await shopifyGraphQL(env, shop, `#graphql
+          query AlreyadaNewOrders($q: String!) {
+            orders(first: 50, sortKey: CREATED_AT, query: $q) {
+              nodes { id name createdAt sourceName cancelledAt displayFulfillmentStatus tags totalPriceSet { shopMoney { amount currencyCode } } }
+            }
+          }
+        `, { q: `created_at:>='${cursor}'` });
+        let latest = cursor;
+        for (const order of data?.orders?.nodes || []) {
+          const r = await upsertNewOrder(env, shop, factsFromGraphql(order));
+          if (r === "created") { found++; await refreshOpsStage(env, shop, order.id, null, "poll"); }
+          if (order.createdAt > latest) latest = order.createdAt;
+        }
+        await setSetting(env.DB, shop, "ops.order_poll_cursor", latest, null);
+      } catch (error) {
+        console.error("Order poll failed", String(error?.message || error).slice(0, 160));
+      }
+    }
+    return found;
+  }
+
+  // ---- Confirmation endpoint (Order Confirmation Desk) ----------------------
+  async function handleConfirmation(env, auth, perms, body) {
+    if (!perms.has("orders.confirm")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const orderId = String(body.orderId || "");
+    const outcome = String(body.outcome || "");
+    const rule = CONFIRM_OUTCOMES[outcome];
+    if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
+    if (!rule) return json({ success: false, error: "outcome must be confirmed, not_reached, data_missing, callback or changed_mind" }, 400);
+    const denied = perms.has("orders.reassign") ? null : await ownsOrReassign(env, auth, perms, orderId);
+    if (denied) return denied;
+
+    const order = await fetchOrder(env, shop, orderId);
+    if (!order) return json({ success: false, error: "Order not found in Shopify" }, 404);
+    if (order.cancelledAt) return json({ success: false, error: "This order is cancelled in Shopify" }, 409);
+    await ensureWorkflowRow(env.DB, shop, orderId, order.name);
+    await upsertNewOrder(env, shop, factsFromGraphql(order));
+    const w = await loadWorkflowRow(env.DB, shop, orderId);
+    if (w.stage === "cancelled") return json({ success: false, error: "This order is cancelled" }, 409);
+    if (Number(w.cancel_risk) === 1) return json({ success: false, error: "A cancellation risk is waiting for a supervisor decision", code: "cancel_risk" }, 409);
+    if (isConfirmed(w) && outcome !== "changed_mind") return json({ success: false, error: "This order is already confirmed", code: "already_confirmed" }, 409);
+
+    const channel = ["call", "whatsapp", "message"].includes(body.channel) ? body.channel : "call";
+    const notes = cleanText(body.notes, 1000);
+    const source = body.orderSource == null || body.orderSource === "" ? null : String(body.orderSource);
+    if (source && !ORDER_SOURCES.includes(source)) return json({ success: false, error: "Unknown order source" }, 400);
+    let nextContactAt = null;
+    if (body.nextContactAt) {
+      const t = Date.parse(String(body.nextContactAt));
+      if (!Number.isFinite(t) || t < Date.now() - 5 * 60000 || t > Date.now() + 7 * 24 * 3600000) {
+        return json({ success: false, error: "The next contact time must be in the future and within 7 days" }, 400);
+      }
+      nextContactAt = new Date(t).toISOString();
+    }
+
+    const fields = {};
+    const prior = await env.DB.prepare(`
+      SELECT COUNT(*) AS n FROM sales_contact_logs WHERE shop_domain = ? AND shopify_order_id = ? AND purpose = 'confirmation' AND outcome = 'no_answer'
+    `).bind(shop, orderId).first();
+    let step = null;
+    let message = "Saved";
+    const createdMs = dbTime(w.order_created_at) || dbTime(order.createdAt);
+
+    switch (outcome) {
+      case "confirmed": {
+        const checklist = body.checklist && typeof body.checklist === "object" ? body.checklist : {};
+        const missing = CHECKLIST_KEYS.filter(k => checklist[k] !== true);
+        if (missing.length) return json({ success: false, error: "Complete every checklist item before confirming", code: "checklist_incomplete", missing }, 400);
+        fields.confirmation_status = "confirmed";
+        fields.confirmation_checklist_json = JSON.stringify(Object.fromEntries(CHECKLIST_KEYS.map(k => [k, true])));
+        fields.confirmation_missing_json = null;
+        fields.confirmed_by_employee_id = auth.employee.id;
+        fields.confirmed_at = nowIso();
+        fields.next_contact_at = null;
+        message = "Order confirmed";
+        break;
+      }
+      case "not_reached": {
+        step = Math.min(3, Number(prior?.n || 0) + 1);
+        const overdue = Number.isFinite(createdMs) && Date.now() - createdMs >= 24 * 3600000;
+        if (step >= 3 || overdue) {
+          fields.confirmation_status = "not_reached";
+          fields.next_contact_at = null;
+          message = "Contact sequence completed without an answer. The order is flagged as not reached for the shift manager.";
+        } else {
+          if (!nextContactAt) return json({ success: false, error: "Set the next contact time", code: "next_contact_required" }, 400);
+          fields.confirmation_status = "pending";
+          fields.next_contact_at = nextContactAt;
+          message = `Attempt ${step} of 3 recorded. Next contact scheduled.`;
+        }
+        break;
+      }
+      case "data_missing": {
+        const list = Array.isArray(body.missingFields) ? body.missingFields.filter(f => MISSING_FIELDS.includes(f)) : [];
+        if (!list.length) return json({ success: false, error: "Choose which customer data is missing" }, 400);
+        fields.confirmation_status = "data_missing";
+        fields.confirmation_missing_json = JSON.stringify(list);
+        fields.next_contact_at = nextContactAt;
+        message = "Missing data recorded";
+        break;
+      }
+      case "callback":
+        if (!nextContactAt) return json({ success: false, error: "Set the callback time", code: "next_contact_required" }, 400);
+        fields.confirmation_status = "pending";
+        fields.next_contact_at = nextContactAt;
+        message = "Callback scheduled";
+        break;
+      case "changed_mind":
+        if (!notes) return json({ success: false, error: "Write the customer's reason" }, 400);
+        break;
+      default:
+        return json({ success: false, error: "Unknown outcome" }, 400);
+    }
+    if (source) fields.order_source = source;
+    if (rule.contact) fields.contact_status = rule.contact;
+    fields.contact_attempts = Number(w.contact_attempts || 0) + 1;
+    fields.last_contacted_by_employee_id = auth.employee.id;
+    fields.last_contacted_at = nowIso();
+    if (outcome !== "changed_mind" || Object.keys(fields).length) {
+      const ok = await updateWorkflow(env.DB, w, fields);
+      if (!ok) return conflict();
+    }
+    await env.DB.prepare(`
+      INSERT INTO sales_contact_logs (shop_domain, shopify_order_id, employee_id, outcome, notes, callback_at, stage_before, stage_after, channel, purpose, sequence_step, next_contact_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmation', ?, ?)
+    `).bind(shop, orderId, auth.employee.id, rule.log, notes || null, nextContactAt, w.stage, w.stage, channel, step, nextContactAt).run();
+    await logActivity(env.DB, {
+      shop, actorId: auth.employee.id, action: "order.confirmation", entityType: "shopify_order", entityId: orderId,
+      before: { confirmation: confirmationOf(w) },
+      after: { outcome, confirmation: fields.confirmation_status || confirmationOf(w), step, channel, order_source: source },
+      metadata: { missing: fields.confirmation_missing_json ? JSON.parse(fields.confirmation_missing_json) : undefined, notes: notes || undefined },
+    });
+    if (outcome === "changed_mind") {
+      await raiseCancelRisk(env, shop, orderId, auth.employee.id, notes, "confirmation");
+      message = "Cancellation risk recorded and sent to the shift manager (Retention). The order is not cancelled.";
+    }
+    await refreshOpsStage(env, shop, orderId, auth.employee.id, `confirmation:${outcome}`);
+    return json({ success: true, message, workflow: await loadSalesWorkflow(env.DB, shop, orderId) });
+  }
+
+  // ---- Cancellation risk (SOP §9/§10: never cancel directly) ----------------
+  async function raiseCancelRisk(env, shop, orderId, actorId, reason, source) {
+    const w = await ensureWorkflowRow(env.DB, shop, orderId, null);
+    await env.DB.prepare(`
+      UPDATE sales_order_workflows SET cancel_risk = 1, cancel_risk_reason = ?, cancel_risk_at = ?, cancel_risk_by_employee_id = ?,
+        cancel_risk_outcome = NULL, cancel_risk_resolved_at = NULL, cancel_risk_resolved_by_employee_id = NULL, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).bind(reason ? String(reason).slice(0, 1000) : null, nowIso(), actorId, w.id).run();
+    await logActivity(env.DB, {
+      shop, actorId, action: "order.cancel_risk", entityType: "shopify_order", entityId: orderId,
+      before: { stage: w.stage, status: w.fulfillment_status }, after: { cancel_risk: 1 }, metadata: { reason, source },
+    });
+    await refreshOpsStage(env, shop, orderId, actorId, `cancel_risk:${source}`);
+  }
+
+  // Used by the Phase 2 contact endpoint (index.js) for "customer cancelled".
+  async function raiseCancelRiskFromContact(env, auth, orderId, notes) {
+    const shop = auth.employee.shop_domain;
+    const w = await ensureWorkflowRow(env.DB, shop, orderId, null);
+    if (w.stage === "cancelled") return { error: "This order is already cancelled" };
+    await env.DB.prepare(`
+      INSERT INTO sales_contact_logs (shop_domain, shopify_order_id, employee_id, outcome, notes, stage_before, stage_after, purpose)
+      VALUES (?, ?, ?, 'customer_cancelled', ?, ?, ?, 'follow_up')
+    `).bind(shop, orderId, auth.employee.id, notes, w.stage, w.stage).run();
+    await raiseCancelRisk(env, shop, orderId, auth.employee.id, notes, "contact");
+    return { ok: true };
+  }
+
+  // Supervisor (Retention handoff until Phase 4 tickets) records the outcome.
+  async function handleCancelRisk(env, auth, perms, body) {
+    if (!perms.has("orders.reassign")) return forbidden("Only a supervisor can decide a cancellation risk");
+    const shop = auth.employee.shop_domain;
+    const orderId = String(body.orderId || "");
+    const decision = String(body.decision || "");
+    const notes = cleanText(body.notes, 1000);
+    if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
+    if (!["retained", "cancel_approved"].includes(decision)) return json({ success: false, error: "decision must be retained or cancel_approved" }, 400);
+    if (!notes) return json({ success: false, error: "Write the outcome of the Retention conversation" }, 400);
+    const w = await loadWorkflowRow(env.DB, shop, orderId);
+    if (!w || Number(w.cancel_risk) !== 1) return json({ success: false, error: "There is no open cancellation risk on this order" }, 409);
+
+    const fields = {
+      cancel_risk: 0, cancel_risk_outcome: decision, cancel_risk_resolved_at: nowIso(), cancel_risk_resolved_by_employee_id: auth.employee.id,
+    };
+    let sync = null;
+    if (decision === "cancel_approved") {
+      fields.stage = "cancelled";
+      fields.contact_status = "customer_cancelled";
+      fields.contact_notes = notes;
+    }
+    const ok = await updateWorkflow(env.DB, w, fields);
+    if (!ok) return conflict();
+    if (decision === "cancel_approved") {
+      const booking = await env.DB.prepare(`SELECT id, status FROM delivery_bookings WHERE shop_domain = ? AND shopify_order_id = ? AND status <> 'cancelled'`).bind(shop, orderId).first();
+      if (booking) {
+        await env.DB.prepare(`UPDATE delivery_bookings SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(booking.id).run();
+        await env.DB.prepare(`
+          INSERT INTO delivery_booking_events (booking_id, actor_employee_id, event_type, before_json, after_json, metadata_json)
+          VALUES (?, ?, 'cancelled', ?, ?, ?)
+        `).bind(booking.id, auth.employee.id, JSON.stringify({ status: booking.status }), JSON.stringify({ status: "cancelled" }), JSON.stringify({ reason: "cancellation approved after Retention" })).run();
+      }
+      if (w.fulfillment_type) {
+        try { sync = await syncTags(env, shop, orderId); } catch (error) { sync = { error: String(error?.message || error) }; }
+      }
+    }
+    await logActivity(env.DB, {
+      shop, actorId: auth.employee.id, action: "order.cancel_risk_resolved", entityType: "shopify_order", entityId: orderId,
+      before: { cancel_risk: 1, stage: w.stage }, after: { decision, stage: fields.stage || w.stage }, metadata: { notes },
+    });
+    await refreshOpsStage(env, shop, orderId, auth.employee.id, `retention:${decision}`);
+    return json({
+      success: true,
+      message: decision === "retained"
+        ? "Customer retained. The order continues."
+        : "Cancellation approved in the app. Cancel or refund the order in Shopify Admin if needed: the app never cancels Shopify orders.",
+      workflow: await loadSalesWorkflow(env.DB, shop, orderId),
+      sync,
+    });
+  }
+
+  // Summary for the order workspace.
+  async function operationsInfo(env, shop, orderId, w) {
+    const hours = await getSetting(env.DB, shop, "ops.hours");
+    const first = await env.DB.prepare(`
+      SELECT MIN(created_at) AS first_confirmation_at FROM sales_contact_logs WHERE shop_domain = ? AND shopify_order_id = ? AND purpose = 'confirmation'
+    `).bind(shop, orderId).first();
+    const events = await env.DB.prepare(`
+      SELECT e.from_stage, e.to_stage, e.reason, e.created_at,
+             COALESCE(NULLIF(TRIM(emp.display_name), ''), emp.email, CASE WHEN emp.id IS NOT NULL THEN 'Employee #' || emp.id END) AS actor
+      FROM order_stage_events e LEFT JOIN employees emp ON emp.id = e.employee_id
+      WHERE e.shop_domain = ? AND e.shopify_order_id = ? ORDER BY e.created_at, e.id
+    `).bind(shop, orderId).all();
+    const safe = t => { try { return t ? JSON.parse(t) : null; } catch { return null; } };
+    const row = w ? { ...w, first_confirmation_at: first?.first_confirmation_at } : null;
+    return {
+      opsStage: w ? (w.ops_stage || deriveOpsStage(w)) : "created",
+      confirmation: confirmationOf(w),
+      checklist: safe(w?.confirmation_checklist_json),
+      missing: safe(w?.confirmation_missing_json),
+      nextContactAt: w?.next_contact_at || null,
+      confirmedAt: w?.confirmed_at || null,
+      orderSource: w?.order_source || null,
+      segment: w?.order_value_segment || null,
+      sla: row ? confirmationSla(row, hours) : null,
+      cancelRisk: w ? { open: Number(w.cancel_risk) === 1, reason: w.cancel_risk_reason, at: w.cancel_risk_at, outcome: w.cancel_risk_outcome, resolvedAt: w.cancel_risk_resolved_at } : null,
+      shopifyCancelledAt: w?.shopify_cancelled_at || null,
+      stageEvents: events.results || [],
+      checklistKeys: CHECKLIST_KEYS, missingFields: MISSING_FIELDS, sources: ORDER_SOURCES,
+    };
+  }
+
+  async function withSla(env, shop, items) {
+    const hours = await getSetting(env.DB, shop, "ops.hours");
+    return items.map(i => ({ ...i, confirmation: confirmationOf(i), sla: confirmationSla(i, hours) }));
   }
 
   // ---------------------------------------------------------------------------
@@ -1932,6 +2676,8 @@ export function createEngine(deps) {
     if (path === "/api/settings/branches/refresh" && method === "POST") return await handleBranchesRefresh(env, auth, perms);
     if (path === "/api/settings/branches" && method === "POST") return await handleBranchSave(env, auth, perms, body);
     if (path === "/api/sync/retry" && method === "POST") return await handleSyncRetry(env, auth, perms, body);
+    if (path === "/api/orders/confirmation" && method === "POST") return await handleConfirmation(env, auth, perms, body);
+    if (path === "/api/orders/cancel-risk" && method === "POST") return await handleCancelRisk(env, auth, perms, body);
     return json({ success: false, error: "Route not found" }, 404);
   }
 
@@ -1965,7 +2711,7 @@ export function createEngine(deps) {
     return suggested;
   }
 
-  return { handle, runScheduled, viewOrderIds, workflowSummaries, syncTags, permissionSet, applyCheckoutType };
+  return { handle, runScheduled, viewOrderIds, workflowSummaries, syncTags, permissionSet, applyCheckoutType, refreshOpsStage, raiseCancelRiskFromContact, handleOrderWebhook, pollNewOrders };
 }
 
 export const ENGINE_PATHS = new Set([
@@ -1975,4 +2721,5 @@ export const ENGINE_PATHS = new Set([
   "/api/branches", "/api/my-work",
   "/api/settings", "/api/settings/rates/refresh", "/api/settings/rates",
   "/api/settings/branches/refresh", "/api/settings/branches", "/api/sync/retry",
+  "/api/orders/confirmation", "/api/orders/cancel-risk",
 ]);

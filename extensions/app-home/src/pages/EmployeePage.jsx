@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api, post, loadMe } from '../lib/api.js';
 import { tr, ROLES, roleLabel, formatDate } from '../lib/i18n.js';
-import { Page, Card, Button, Badge, Alert, Field, Input, Select, Empty, Skeleton, Modal, Confirm, Tabs, useAction } from '../ui/kit.jsx';
+import { Page, Card, Button, Badge, Alert, TextField, Select, Empty, Skeleton, Modal, Confirm, Tabs, useAction, Stack, Row, End, Muted } from '../ui/kit.jsx';
 
 const STATUS = { active: ['نشط', 'Active', 'success'], pending: ['بانتظار التفعيل', 'Pending', 'warning'], suspended: ['موقوف', 'Suspended', 'critical'] };
 
@@ -36,7 +36,7 @@ export default function EmployeePage() {
       {error && <Alert tone="critical">{error}</Alert>}
       {me && !isAdmin && <Alert tone="info">{tr('إدارة الفريق متاحة لمدير النظام فقط.', 'Team management is available to admins only.')}</Alert>}
       {isAdmin && (
-        <>
+        <Stack>
           <Tabs value={filter} onChange={setFilter} items={[
             { value: 'all', label: tr('الكل', 'All'), count: (employees || []).length },
             { value: 'pending', label: tr('بانتظار التفعيل', 'Pending'), count: count('pending') },
@@ -44,34 +44,43 @@ export default function EmployeePage() {
             { value: 'suspended', label: tr('موقوف', 'Suspended'), count: count('suspended') },
           ]} />
           <Alert tone="info">{tr('يظهر الموظف بعد أول فتح للتطبيق. موظفو الفروع يحتاجون فرعاً. السائقون يعملون في Shipday.', 'Staff appear after first opening the app. Branch staff need a branch. Drivers work in Shipday.')}</Alert>
-          <div style={{ height: '12px' }} />
-          <Card flush>
-            {!employees && <div style={{ padding: '16px' }}><Skeleton lines={5} /></div>}
+          <s-section padding="none">
+            {!employees && <Skeleton />}
             {employees && !shown.length && <Empty icon="team" title={tr('لا يوجد موظفون هنا', 'No employees here')} />}
             {shown.length > 0 && (
-              <table className="ao-table ao-table--cards">
-                <thead><tr><th>{tr('الموظف', 'Employee')}</th><th>{tr('الدور', 'Role')}</th><th>{tr('الفرع', 'Branch')}</th><th>{tr('الحالة', 'Status')}</th><th>{tr('آخر ظهور', 'Last seen')}</th></tr></thead>
-                <tbody>
+              <s-table variant="auto">
+                <s-table-header-row>
+                  <s-table-header listSlot="primary">{tr('الموظف', 'Employee')}</s-table-header>
+                  <s-table-header listSlot="secondary">{tr('البريد', 'Email')}</s-table-header>
+                  <s-table-header listSlot="labeled">{tr('الدور', 'Role')}</s-table-header>
+                  <s-table-header listSlot="labeled">{tr('الفرع', 'Branch')}</s-table-header>
+                  <s-table-header listSlot="inline">{tr('الحالة', 'Status')}</s-table-header>
+                  <s-table-header listSlot="labeled">{tr('آخر ظهور', 'Last seen')}</s-table-header>
+                </s-table-header-row>
+                <s-table-body>
                   {shown.map(e => {
                     const [sar, sen, tone] = STATUS[e.status] || [e.status, e.status, 'neutral'];
+                    const linkId = `emp-${e.id}`;
+                    const self = Number(e.id) === Number(me?.employee?.id);
                     return (
-                      <tr key={e.id} onClick={() => setEditing(e)} tabIndex={0} onKeyDown={ev => { if (ev.key === 'Enter') setEditing(e); }}>
-                        <td className="ao-td-primary">
-                          <span><span className="ao-strong">{e.display_name || e.email || `${tr('موظف', 'Employee')} #${e.id}`}</span>{Number(e.id) === Number(me?.employee?.id) && <> <Badge tone="info" plain>{tr('أنت', 'You')}</Badge></>}<span className="ao-small ao-muted" style={{ display: 'block' }}>{e.email || ''}</span></span>
-                          <span className="ao-show-sm"><Badge tone={tone}>{tr(sar, sen)}</Badge></span>
-                        </td>
-                        <td data-label={tr('الدور', 'Role')}>{roleLabel(e.role_code)}</td>
-                        <td data-label={tr('الفرع', 'Branch')}>{e.role_code === 'branch_staff' ? (branchName(e.branch_location_id) || <span style={{ color: 'var(--c-critical)' }}>{tr('غير محدد', 'Not set')}</span>) : '—'}</td>
-                        <td className="ao-td-hide-sm"><Badge tone={tone}>{tr(sar, sen)}</Badge></td>
-                        <td data-label={tr('آخر ظهور', 'Last seen')} className="ao-small ao-muted">{formatDate(e.last_seen_at)}</td>
-                      </tr>
+                      <s-table-row key={e.id} clickDelegate={linkId}>
+                        <s-table-cell>
+                          <s-link id={linkId} onClick={() => setEditing(e)}>{e.display_name || e.email || `${tr('موظف', 'Employee')} #${e.id}`}</s-link>
+                          {self ? ` (${tr('أنت', 'You')})` : ''}
+                        </s-table-cell>
+                        <s-table-cell>{e.email || '—'}</s-table-cell>
+                        <s-table-cell>{roleLabel(e.role_code)}</s-table-cell>
+                        <s-table-cell>{e.role_code === 'branch_staff' ? (branchName(e.branch_location_id) || <s-text tone="critical">{tr('غير محدد', 'Not set')}</s-text>) : '—'}</s-table-cell>
+                        <s-table-cell><Badge tone={tone}>{tr(sar, sen)}</Badge></s-table-cell>
+                        <s-table-cell>{formatDate(e.last_seen_at)}</s-table-cell>
+                      </s-table-row>
                     );
                   })}
-                </tbody>
-              </table>
+                </s-table-body>
+              </s-table>
             )}
-          </Card>
-        </>
+          </s-section>
+        </Stack>
       )}
       {editing && <EmployeeEditor employee={editing} isSelf={Number(editing.id) === Number(me?.employee?.id)} branches={branches} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); load(); }} />}
     </Page>
@@ -88,36 +97,34 @@ function EmployeeEditor({ employee, isSelf, branches, onClose, onSaved }) {
     const r = await action.run(key, () => post('/api/admin/employees', { employeeId: employee.id, ...body }), { success: msg });
     if (r && !r.error) onSaved();
   };
+  if (confirm) return <Confirm title={tr('إيقاف الحساب', 'Suspend account')} tone="critical" confirmLabel={tr('إيقاف', 'Suspend')} message={tr('لن يتمكن الموظف من استخدام التطبيق حتى إعادة التفعيل.', 'The employee cannot use the app until reactivated.')} onConfirm={() => act('suspend', { action: 'suspend' }, tr('تم إيقاف الحساب', 'Account suspended'))} onClose={() => setConfirm(null)} />;
   return (
     <Modal title={employee.display_name || employee.email || `#${employee.id}`} onClose={onClose}>
-      <div className="ao-stack">
-        {action.error && <Alert tone="critical">{action.error}</Alert>}
-        <div className="ao-row" style={{ flexWrap: 'nowrap', alignItems: 'flex-end' }}>
-          <Field label={tr('الاسم الظاهر', 'Display name')}><Input value={name} onInput={e => setName(e.currentTarget.value)} /></Field>
-          <Button busy={action.busy === 'name'} disabled={!name.trim() || name === employee.display_name} onClick={() => act('name', { action: 'set_name', displayName: name }, tr('تم حفظ الاسم', 'Name saved'))}>{tr('حفظ', 'Save')}</Button>
-        </div>
-        {!isSelf && (
-          <>
-            <div className="ao-row" style={{ flexWrap: 'nowrap', alignItems: 'flex-end' }}>
-              <Field label={tr('الدور', 'Role')}><Select value={role} onChange={e => setRole(e.currentTarget.value)} options={ROLES.map(r => ({ value: r.value, label: tr(r.ar, r.en) }))} /></Field>
-              {employee.status === 'active' && <Button busy={action.busy === 'role'} disabled={role === employee.role_code} onClick={() => act('role', { action: 'set_role', roleCode: role }, tr('تم تغيير الدور', 'Role changed'))}>{tr('حفظ', 'Save')}</Button>}
-            </div>
-            {(role === 'branch_staff' || employee.role_code === 'branch_staff') && (
-              <div className="ao-row" style={{ flexWrap: 'nowrap', alignItems: 'flex-end' }}>
-                <Field label={tr('الفرع', 'Branch')}><Select value={branch} onChange={e => setBranch(e.currentTarget.value)} options={[{ value: '', label: tr('بدون فرع', 'No branch') }, ...branches.map(b => ({ value: b.location_id, label: b.location_name }))]} /></Field>
-                <Button busy={action.busy === 'branch'} disabled={branch === (employee.branch_location_id || '')} onClick={() => act('branch', { action: 'set_branch', locationId: branch || null }, tr('تم حفظ الفرع', 'Branch saved'))}>{tr('حفظ', 'Save')}</Button>
-              </div>
-            )}
-            <hr className="ao-divider" />
-            <div className="ao-row ao-row--end">
-              {employee.status !== 'active' && <Button variant="primary" busy={action.busy === 'activate'} onClick={() => act('activate', { action: 'activate', roleCode: role }, tr('تم تفعيل الحساب', 'Account activated'))}>{employee.status === 'pending' ? tr('تفعيل', 'Activate') : tr('إعادة التفعيل', 'Reactivate')}</Button>}
-              {employee.status === 'active' && <Button variant="danger-plain" onClick={() => setConfirm(true)}>{tr('إيقاف الحساب', 'Suspend account')}</Button>}
-            </div>
-          </>
-        )}
-        {isSelf && <p className="ao-small ao-muted" style={{ margin: 0 }}>{tr('لا يمكنك تغيير دورك أو حالة حسابك.', 'You cannot change your own role or status.')}</p>}
-      </div>
-      {confirm && <Confirm title={tr('إيقاف الحساب', 'Suspend account')} tone="critical" confirmLabel={tr('إيقاف', 'Suspend')} message={tr('لن يتمكن الموظف من استخدام التطبيق حتى إعادة التفعيل.', 'The employee cannot use the app until reactivated.')} onConfirm={() => act('suspend', { action: 'suspend' }, tr('تم إيقاف الحساب', 'Account suspended'))} onClose={() => setConfirm(null)} />}
+      {action.error && <Alert tone="critical">{action.error}</Alert>}
+      <Stack gap="small-300">
+        <TextField label={tr('الاسم الظاهر', 'Display name')} value={name} onValue={setName} />
+        <End><Button busy={action.busy === 'name'} disabled={!name.trim() || name === employee.display_name} onClick={() => act('name', { action: 'set_name', displayName: name }, tr('تم حفظ الاسم', 'Name saved'))}>{tr('حفظ الاسم', 'Save name')}</Button></End>
+      </Stack>
+      {!isSelf && (
+        <Stack>
+          <Stack gap="small-300">
+            <Select label={tr('الدور', 'Role')} value={role} onValue={setRole} options={ROLES.map(r => ({ value: r.value, label: tr(r.ar, r.en) }))} />
+            {employee.status === 'active' && <End><Button busy={action.busy === 'role'} disabled={role === employee.role_code} onClick={() => act('role', { action: 'set_role', roleCode: role }, tr('تم تغيير الدور', 'Role changed'))}>{tr('حفظ الدور', 'Save role')}</Button></End>}
+          </Stack>
+          {(role === 'branch_staff' || employee.role_code === 'branch_staff') && (
+            <Stack gap="small-300">
+              <Select label={tr('الفرع', 'Branch')} value={branch} onValue={setBranch} options={[{ value: '', label: tr('بدون فرع', 'No branch') }, ...branches.filter(b => b.operational || b.location_id === employee.branch_location_id).map(b => ({ value: b.location_id, label: b.operational ? b.location_name : `${b.location_name} (${tr('متوقف', 'disabled')})` }))]} />
+              <End><Button busy={action.busy === 'branch'} disabled={branch === (employee.branch_location_id || '')} onClick={() => act('branch', { action: 'set_branch', locationId: branch || null }, tr('تم حفظ الفرع', 'Branch saved'))}>{tr('حفظ الفرع', 'Save branch')}</Button></End>
+            </Stack>
+          )}
+          <s-divider />
+          <End>
+            {employee.status !== 'active' && <Button variant="primary" busy={action.busy === 'activate'} onClick={() => act('activate', { action: 'activate', roleCode: role }, tr('تم تفعيل الحساب', 'Account activated'))}>{employee.status === 'pending' ? tr('تفعيل', 'Activate') : tr('إعادة التفعيل', 'Reactivate')}</Button>}
+            {employee.status === 'active' && <Button variant="danger-plain" onClick={() => setConfirm(true)}>{tr('إيقاف الحساب', 'Suspend account')}</Button>}
+          </End>
+        </Stack>
+      )}
+      {isSelf && <Muted>{tr('لا يمكنك تغيير دورك أو حالة حسابك.', 'You cannot change your own role or status.')}</Muted>}
     </Modal>
   );
 }

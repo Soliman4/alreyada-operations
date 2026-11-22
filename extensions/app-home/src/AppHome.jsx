@@ -9,10 +9,8 @@ import EmployeePage from './pages/EmployeePage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
 import NotFoundPage from './pages/NotFoundPage.jsx';
 import { applyDirection } from './lib/i18n.js';
-import { injectStyles } from './ui/styles.js';
 
 export default async () => {
-  injectStyles();
   applyDirection();
   render(<App />, document.body);
 };

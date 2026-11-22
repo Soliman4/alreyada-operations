@@ -1012,7 +1012,7 @@ import { createEngine, ENGINE_PATHS, testMockBase } from "./engine.js";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
@@ -1593,10 +1593,14 @@ async function handleEmployeeAdmin(request, env, auth) {
       const locationId = body.locationId == null || body.locationId === "" ? null : String(body.locationId);
       if (locationId !== null) {
         const branch = await env.DB.prepare(`
-          SELECT 1 FROM branch_settings WHERE shop_domain = ? AND location_id = ?
+          SELECT pickup_enabled, shopify_status FROM branch_settings WHERE shop_domain = ? AND location_id = ?
         `).bind(auth.employee.shop_domain, locationId).first();
         if (!branch) {
-          return json({ success: false, error: "Unknown branch. Refresh locations in Settings first." }, 400);
+          return json({ success: false, error: "Unknown branch. Sync Shopify locations in Settings first." }, 400);
+        }
+        // Only enabled branches that Shopify still lists as active can be assigned.
+        if (Number(branch.pickup_enabled) !== 1 || (branch.shopify_status && branch.shopify_status !== "active")) {
+          return json({ success: false, error: "This branch is disabled. Enable it in Settings first." }, 400);
         }
       }
       await env.DB.prepare(`
@@ -2532,6 +2536,30 @@ function validCapacity(value) {
   return Number.isInteger(n) && n >= 1 && n <= 10000;
 }
 
+// References that make a route part of delivery history.
+async function routeUsage(db, routeId) {
+  const row = await db.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM delivery_bookings WHERE route_id = ?) AS bookings,
+      (SELECT COUNT(*) FROM delivery_call_logs c
+         JOIN delivery_route_slots s ON s.id = c.selected_route_slot_id
+        WHERE s.route_id = ?) AS callLogs
+  `).bind(routeId, routeId).first();
+  return { bookings: Number(row?.bookings || 0), callLogs: Number(row?.callLogs || 0) };
+}
+
+// Areas are shared reference data (no shop column), so usage is checked
+// across every route and booking, not only this shop's.
+async function areaUsage(db, areaId) {
+  const row = await db.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM delivery_bookings WHERE area_id = ?) AS bookings,
+      (SELECT COUNT(*) FROM delivery_route_areas WHERE area_id = ?) AS routes,
+      (SELECT COUNT(*) FROM delivery_areas WHERE parent_area_id = ?) AS children
+  `).bind(areaId, areaId, areaId).first();
+  return { bookings: Number(row?.bookings || 0), routes: Number(row?.routes || 0), children: Number(row?.children || 0) };
+}
+
 async function handleRouteAdmin(request, env, auth) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -2545,7 +2573,8 @@ async function handleRouteAdmin(request, env, auth) {
         r.id, r.code, r.name_ar, r.name_en, r.default_capacity,
         r.active, r.notes, r.created_at, r.updated_at,
         COUNT(DISTINCT CASE WHEN ra.active = 1 THEN ra.area_id END) AS areas_count,
-        COUNT(DISTINCT CASE WHEN rd.enabled = 1 THEN rd.id END) AS enabled_days_count
+        COUNT(DISTINCT CASE WHEN rd.enabled = 1 THEN rd.id END) AS enabled_days_count,
+        (SELECT COUNT(*) FROM delivery_bookings b WHERE b.route_id = r.id) AS bookings_count
       FROM delivery_routes r
       LEFT JOIN delivery_route_areas ra ON ra.route_id = r.id
       LEFT JOIN delivery_route_days rd ON rd.route_id = r.id
@@ -2753,6 +2782,53 @@ async function handleRouteAdmin(request, env, auth) {
       });
 
       return json({ success: true, route: updated });
+    }
+
+    // DELETE /api/admin/routes/:id
+    // Permanent deletion only when nothing references the route (no bookings in
+    // any status, no call logs on its slots). Otherwise the route is deactivated:
+    // history stays readable and the booking triggers refuse new bookings.
+    if (!subResource && request.method === "DELETE") {
+      const usage = await routeUsage(env.DB, routeId);
+      if (usage.bookings > 0 || usage.callLogs > 0) {
+        if (Number(route.active) === 1) {
+          await env.DB.prepare(`
+            UPDATE delivery_routes SET active = 0, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND shop_domain = ?
+          `).bind(routeId, shop).run();
+        }
+        await logActivity(env.DB, {
+          shop, actorId,
+          action: "delivery.route.deactivate",
+          entityType: "delivery_route",
+          entityId: routeId,
+          before: { code: route.code, name_ar: route.name_ar, active: route.active },
+          after: { active: 0 },
+          metadata: { reason: "has_history", ...usage }
+        });
+        return json({
+          success: true, result: "deactivated", usage,
+          message: "The route has delivery history, so it was deactivated instead of deleted. Its bookings stay readable."
+        });
+      }
+      // No history: remove the route's own configuration rows, then the route,
+      // in one transaction. Foreign keys are RESTRICT, so any reference missed
+      // here makes the whole batch fail instead of deleting history.
+      await env.DB.batch([
+        env.DB.prepare(`DELETE FROM delivery_route_areas WHERE route_id = ?`).bind(routeId),
+        env.DB.prepare(`DELETE FROM delivery_route_slots WHERE route_id = ?`).bind(routeId),
+        env.DB.prepare(`DELETE FROM delivery_route_days WHERE route_id = ?`).bind(routeId),
+        env.DB.prepare(`DELETE FROM delivery_routes WHERE id = ? AND shop_domain = ?`).bind(routeId, shop),
+      ]);
+      await logActivity(env.DB, {
+        shop, actorId,
+        action: "delivery.route.delete",
+        entityType: "delivery_route",
+        entityId: routeId,
+        before: { code: route.code, name_ar: route.name_ar, name_en: route.name_en, default_capacity: route.default_capacity, active: route.active },
+        metadata: usage
+      });
+      return json({ success: true, result: "deleted", usage, message: "Route deleted permanently" });
     }
 
     // PUT /api/admin/routes/:id/schedule
@@ -2983,7 +3059,9 @@ async function handleRouteAdmin(request, env, auth) {
     const search = String(url.searchParams.get("search") || "").trim();
     const type = url.searchParams.get("area_type");
     const params = [];
-    let where = "WHERE a.active = 1 AND g.active = 1";
+    // Admin listing may include deactivated areas (shown with their status).
+    const includeInactive = url.searchParams.get("include_inactive") === "1";
+    let where = includeInactive ? "WHERE g.active = 1" : "WHERE a.active = 1 AND g.active = 1";
     if (governorateId) {
       if (!/^\d+$/.test(governorateId)) return json({ success: false, error: "Invalid governorate_id" }, 400);
       where += " AND a.governorate_id = ?";
@@ -3003,14 +3081,72 @@ async function handleRouteAdmin(request, env, auth) {
     const result = await env.DB.prepare(`
       SELECT a.id, a.governorate_id, a.parent_area_id, a.name_ar, a.name_en,
              a.area_type, a.active, g.name_ar AS governorate_name_ar,
-             g.name_en AS governorate_name_en
+             g.name_en AS governorate_name_en,
+             (SELECT COUNT(*) FROM delivery_bookings b WHERE b.area_id = a.id) AS bookings_count,
+             (SELECT COUNT(*) FROM delivery_route_areas ra WHERE ra.area_id = a.id) AS routes_count,
+             (SELECT COUNT(*) FROM delivery_areas c WHERE c.parent_area_id = a.id) AS children_count
       FROM delivery_areas a
       JOIN governorates g ON g.id = a.governorate_id
       ${where}
-      ORDER BY g.name_ar, a.name_ar
+      ORDER BY a.active DESC, g.name_ar, a.name_ar
       LIMIT 500
     `).bind(...params).all();
     return json({ success: true, areas: result.results || [] });
+  }
+
+  // DELETE /api/admin/areas/:id
+  // Permanent deletion only when no booking, route assignment or child area
+  // references the area. Otherwise it is deactivated: existing bookings keep
+  // their area and name, and the booking triggers refuse new bookings in it.
+  const areaMatch = path.match(/^\/api\/admin\/areas\/(\d+)$/);
+  if (areaMatch && request.method === "DELETE") {
+    const areaId = Number(areaMatch[1]);
+    if (!Number.isSafeInteger(areaId) || areaId < 1) return json({ success: false, error: "Invalid area ID" }, 400);
+    const area = await env.DB.prepare(`
+      SELECT id, governorate_id, parent_area_id, name_ar, name_en, area_type, active
+      FROM delivery_areas WHERE id = ?
+    `).bind(areaId).first();
+    if (!area) return json({ success: false, error: "Area not found" }, 404);
+    // Areas carry no shop column. Refuse when another shop's routes or
+    // bookings use it, so one shop can never change another shop's data.
+    const foreign = await env.DB.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM delivery_route_areas ra JOIN delivery_routes r ON r.id = ra.route_id
+          WHERE ra.area_id = ? AND r.shop_domain <> ?) +
+        (SELECT COUNT(*) FROM delivery_bookings b WHERE b.area_id = ? AND b.shop_domain <> ?) AS total
+    `).bind(areaId, shop, areaId, shop).first();
+    if (Number(foreign?.total || 0) > 0) {
+      return json({ success: false, error: "This area is used by another store and cannot be changed here" }, 409);
+    }
+    const usage = await areaUsage(env.DB, areaId);
+    if (usage.bookings > 0 || usage.routes > 0 || usage.children > 0) {
+      if (Number(area.active) === 1) {
+        await env.DB.prepare(`UPDATE delivery_areas SET active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(areaId).run();
+      }
+      await logActivity(env.DB, {
+        shop, actorId,
+        action: "delivery.area.deactivate",
+        entityType: "delivery_area",
+        entityId: areaId,
+        before: { name_ar: area.name_ar, name_en: area.name_en, active: area.active },
+        after: { active: 0 },
+        metadata: { reason: "referenced", ...usage }
+      });
+      return json({
+        success: true, result: "deactivated", usage,
+        message: "The area is used by routes or bookings, so it was deactivated instead of deleted. Existing bookings keep it."
+      });
+    }
+    await env.DB.prepare(`DELETE FROM delivery_areas WHERE id = ?`).bind(areaId).run();
+    await logActivity(env.DB, {
+      shop, actorId,
+      action: "delivery.area.delete",
+      entityType: "delivery_area",
+      entityId: areaId,
+      before: area,
+      metadata: usage
+    });
+    return json({ success: true, result: "deleted", usage, message: "Area deleted permanently" });
   }
 
   if (path === "/api/admin/areas" && request.method === "POST") {
@@ -3160,6 +3296,7 @@ async function loadContactLogs(db, shop, orderId) {
   const result = await db.prepare(`
     SELECT
       l.id, l.outcome, l.notes, l.callback_at, l.stage_before, l.stage_after,
+      l.channel, l.purpose, l.sequence_step, l.next_contact_at,
       l.created_at, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS employee_name
     FROM sales_contact_logs l
     LEFT JOIN employees e ON e.id = l.employee_id
@@ -3270,6 +3407,7 @@ async function handleSalesWorkflow(request, env, auth, path) {
       try { appliedType = await engine.applyCheckoutType(env, shop, orderId, auth.employee.id); }
       catch (error) { console.error("Checkout type not applied", String(error?.message || error).slice(0, 120)); }
     }
+    await engine.refreshOpsStage(env, shop, orderId, auth.employee.id, "stock_check");
     const workflow = await loadSalesWorkflow(env.DB, shop, orderId);
     return json({ success: true, message: "Stock check saved", workflow, appliedType });
   }
@@ -3307,6 +3445,21 @@ async function handleSalesWorkflow(request, env, auth, path) {
 
   const denied = await authorizeOrderWork(env, auth, orderId);
   if (denied) return denied;
+
+  // SOP Part 3: a cancellation request is never applied directly. It becomes a
+  // cancellation risk that a supervisor resolves with the customer (Retention).
+  if (outcome === "customer_cancelled") {
+    const risk = await engine.raiseCancelRiskFromContact(env, auth, orderId, notes);
+    if (risk.error) return json({ success: false, error: risk.error }, 409);
+    const [workflow, contactLogs] = await Promise.all([
+      loadSalesWorkflow(env.DB, shop, orderId),
+      loadContactLogs(env.DB, shop, orderId),
+    ]);
+    return json({
+      success: true, cancelRisk: true, workflow, contactLogs,
+      message: "Cancellation risk recorded. A supervisor decides with the customer (Retention); the order is not cancelled.",
+    });
+  }
 
   const before = await env.DB.prepare(`
     SELECT id, stock_status, stage, contact_status, contact_notes, callback_at, updated_at
@@ -3350,6 +3503,7 @@ async function handleSalesWorkflow(request, env, auth, path) {
     return json({ success: false, error: "This order was updated by someone else. Reload and try again." }, 409);
   }
 
+  await engine.refreshOpsStage(env, shop, orderId, auth.employee.id, `contact:${outcome}`);
   const [workflow, contactLogs] = await Promise.all([
     loadSalesWorkflow(env.DB, shop, orderId),
     loadContactLogs(env.DB, shop, orderId),
@@ -3387,6 +3541,36 @@ async function handleSalesWorkflow(request, env, auth, path) {
 }
 
 
+// Shopify order webhooks: HMAC-SHA256 of the raw body with the app secret,
+// compared in constant time. Only shops with an installed token are accepted.
+// The payload is never logged.
+async function handleShopifyWebhook(request, env) {
+  const raw = await request.text();
+  const given = request.headers.get("x-shopify-hmac-sha256") || "";
+  const shop = String(request.headers.get("x-shopify-shop-domain") || "").toLowerCase();
+  const topic = String(request.headers.get("x-shopify-topic") || "");
+  const webhookId = request.headers.get("x-shopify-webhook-id") || request.headers.get("x-shopify-event-id") || null;
+  if (!env.SHOPIFY_API_SECRET || !given || !/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop)) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.SHOPIFY_API_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(raw)));
+  const expected = btoa(String.fromCharCode(...mac));
+  let diff = expected.length === given.length ? 0 : 1;
+  for (let i = 0; i < Math.min(expected.length, given.length); i++) diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
+  if (diff !== 0) return new Response("Unauthorized", { status: 401 });
+  const installed = await env.DB.prepare(`SELECT 1 FROM shopify_tokens WHERE shop_domain = ?`).bind(shop).first();
+  if (!installed) return new Response("Unknown shop", { status: 404 });
+  let payload = null;
+  try { payload = JSON.parse(raw); } catch { return new Response("Bad payload", { status: 400 }); }
+  try {
+    return await engine.handleOrderWebhook(env, shop, topic, webhookId, payload);
+  } catch (error) {
+    console.error("Webhook processing failed", { topic, error: String(error?.message || error).slice(0, 160) });
+    return new Response("Retry later", { status: 500 });
+  }
+}
+
 // Fulfillment engine (Plan Version 3). Reuses this Worker's auth, permission,
 // logging and Shopify token helpers.
 const engine = createEngine({
@@ -3415,6 +3599,10 @@ export default {
 
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: corsHeaders });
+    }
+
+    if (path === "/webhooks/shopify" && request.method === "POST") {
+      return await handleShopifyWebhook(request, env);
     }
 
     if (ENGINE_PATHS.has(path) && ["GET", "POST"].includes(request.method)) {
@@ -3587,10 +3775,13 @@ export default {
       if (
         (path === "/api/admin/routes" ||
          path === "/api/admin/areas" ||
+         /^\/api\/admin\/areas\/\d+$/.test(path) ||
          /^\/api\/admin\/routes\/\d+(?:\/(?:areas|schedule))?$/.test(path)) &&
-        ["GET", "POST", "PUT"].includes(request.method)
+        ["GET", "POST", "PUT", "DELETE"].includes(request.method)
       ) {
-        const requiredPermission = path.endsWith("/schedule")
+        // Deleting or deactivating routes and areas is delivery setup, like the
+        // weekly schedule: delivery.schedule.manage (Admin, Shipping Team).
+        const requiredPermission = path.endsWith("/schedule") || request.method === "DELETE"
           ? "delivery.schedule.manage"
           : "delivery.booking.manage";
         const auth = await requirePermission(

@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api } from '../lib/api.js';
 import { tr, ltr, lang } from '../lib/i18n.js';
-import { Alert, Button, Field, Select, Skeleton, Textarea, Badge } from './kit.jsx';
+import { Alert, Button, Select, Skeleton, TextField, Badge, Stack, Row, Spread, Tiles, Panel, Muted, Strong, nextIcon, prevIcon } from './kit.jsx';
 
 const WEEKDAYS_AR = ['أحد', 'اثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة', 'سبت'];
 const WEEKDAYS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -74,8 +74,9 @@ export default function DeliveryPicker({ orderId, canBook, busy, onBook, current
     }
   }, [avail, days, weeks]);
 
+
   if (error) return <Alert tone="critical">{error}</Alert>;
-  if (!avail) return <Skeleton lines={4} />;
+  if (!avail) return <Skeleton />;
 
   const needsArea = avail.needsArea || (avail.matched?.length > 1 && !areaId);
   const daySlots = date ? days.get(date) || [] : [];
@@ -83,61 +84,60 @@ export default function DeliveryPicker({ orderId, canBook, busy, onBook, current
   const names = lang.value === 'ar' ? WEEKDAYS_AR : WEEKDAYS_EN;
 
   return (
-    <div className="ao-stack">
+    <Stack>
       {(needsArea || areaId) && (
-        <Field label={tr('منطقة العميل', 'Customer area')} hint={avail.governorate
-          ? `${tr('المحافظة', 'Governorate')}: ${avail.governorate.name_ar}`
-          : tr('لم نتعرف على المحافظة من العنوان. اختر المنطقة يدوياً.', 'Governorate not recognised from the address. Choose the area.')}>
-          <Select value={areaId} onChange={e => { setAreaId(e.currentTarget.value); if (e.currentTarget.value) load(e.currentTarget.value); }}
-            options={[{ value: '', label: tr('اختر المنطقة', 'Choose area') }, ...(avail.areas || []).map(a => ({ value: String(a.id), label: a.name_en ? `${a.name_ar} · ${a.name_en}` : a.name_ar }))]} />
-        </Field>
+        <Select label={tr('منطقة العميل', 'Customer area')} value={areaId}
+          hint={avail.governorate
+            ? `${tr('المحافظة', 'Governorate')}: ${avail.governorate.name_ar}`
+            : tr('لم نتعرف على المحافظة من العنوان. اختر المنطقة يدوياً.', 'Governorate not recognised from the address. Choose the area.')}
+          onValue={v => { setAreaId(v); if (v) load(v); }}
+          options={[{ value: '', label: tr('اختر المنطقة', 'Choose area') }, ...(avail.areas || []).map(a => ({ value: String(a.id), label: a.name_en ? `${a.name_ar} · ${a.name_en}` : a.name_ar }))]} />
       )}
 
       {avail.area && (
-        <div className="ao-row ao-small">
-          <span className="ao-muted">{tr('المنطقة', 'Area')}:</span><span className="ao-strong">{avail.area.name_ar}</span>
-          <span className="ao-muted">·</span><span>{avail.area.governorate_name_ar}</span>
-          {(avail.routes || []).map(r => <Badge key={r.id} tone="info" plain>{r.code}</Badge>)}
-        </div>
+        <Row>
+          <Muted>{tr('المنطقة', 'Area')}:</Muted><Strong>{avail.area.name_ar}</Strong>
+          <Muted>· {avail.area.governorate_name_ar}</Muted>
+          {(avail.routes || []).map(r => <Badge key={r.id} tone="info">{r.code}</Badge>)}
+        </Row>
       )}
       {avail.area && !avail.routes?.length && <Alert tone="warning">{tr('لا يوجد خط توصيل نشط يخدم هذه المنطقة. راجع إعداد الخطوط.', 'No active route serves this area. Check the route setup.')}</Alert>}
 
       {!needsArea && avail.routes?.length > 0 && weeks.length > 0 && (
-        <div>
-          <div className="ao-cal__head">
-            <Button icon="back" variant="plain" disabled={week === 0} onClick={() => setWeek(week - 1)} aria-label={tr('الأسبوع السابق', 'Previous week')} />
-            <span className="ao-strong">{dayLabel(weeks[week][0], { day: 'numeric', month: 'short' })} – {dayLabel(weeks[week][6], { day: 'numeric', month: 'short' })}</span>
-            <Button icon="chevron" variant="plain" disabled={week >= weeks.length - 1} onClick={() => setWeek(week + 1)} aria-label={tr('الأسبوع التالي', 'Next week')} />
-          </div>
-          <div className="ao-cal__grid" role="grid">
-            {ORDER.map(d => <div key={d} className="ao-cal__dow">{names[d]}</div>)}
+        <Stack gap="small-300">
+          <Spread>
+            <Button icon={prevIcon()} variant="plain" disabled={week === 0} onClick={() => setWeek(week - 1)} label={tr('الأسبوع السابق', 'Previous week')} />
+            <Strong>{dayLabel(weeks[week][0], { day: 'numeric', month: 'short' })} – {dayLabel(weeks[week][6], { day: 'numeric', month: 'short' })}</Strong>
+            <Button icon={nextIcon()} variant="plain" disabled={week >= weeks.length - 1} onClick={() => setWeek(week + 1)} label={tr('الأسبوع التالي', 'Next week')} />
+          </Spread>
+          <s-grid gap="small-200" gridTemplateColumns="repeat(7, minmax(0, 1fr))">
+            {ORDER.map(d => <s-box key={`h${d}`} paddingBlock="small-200"><s-stack alignItems="center"><s-text color="subdued">{names[d]}</s-text></s-stack></s-box>)}
             {weeks[week].map(d => {
               const inRange = d >= from;
               const s = inRange ? dayState(days.get(d)) : 'closed';
               const left = (days.get(d) || []).filter(x => x.status === 'available').reduce((n, x) => n + x.remaining, 0);
               const passed = (days.get(d) || []).length > 0 && (days.get(d) || []).every(x => x.status === 'started');
-              const note = !inRange ? '' : s === 'open' ? `${left} ${tr('متاح', 'left')}` : s === 'full' ? tr('مكتمل', 'Full') : passed ? tr('انتهى', 'Passed') : tr('لا يوجد', 'Closed');
+              const note = !inRange ? '' : s === 'open' ? `${left} ${tr('متاح', 'left')}` : s === 'full' ? tr('مكتمل', 'Full') : passed ? tr('انتهى', 'Passed') : tr('مغلق', 'Closed');
+              const selected = date === d;
               return (
-                <button key={d} type="button" role="gridcell" aria-selected={date === d}
-                  className={`ao-day is-${s} ${date === d ? 'is-selected' : ''} ${d === from ? 'is-today' : ''}`}
-                  disabled={!inRange} onClick={() => { setDate(d); setSlot(null); }}>
-                  <span className="ao-day__num">{dayLabel(d, { day: 'numeric' })}</span>
-                  <span className="ao-day__note">{note}</span>
-                </button>
+                <s-clickable key={d} disabled={!inRange || undefined} onClick={() => { setDate(d); setSlot(null); }}
+                  border={selected ? 'large-100 strong' : 'base'} borderRadius="base" paddingBlock="small-200" paddingInline="small-100"
+                  background={selected ? 'strong' : s === 'open' ? 'base' : 'subdued'}
+                  accessibilityLabel={`${dayLabel(d, { weekday: 'long', day: 'numeric', month: 'long' })} ${note}`}>
+                  <s-stack alignItems="center" gap="none">
+                    <s-text type="strong">{dayLabel(d, { day: 'numeric' })}</s-text>
+                    <s-text tone={s === 'open' ? 'success' : s === 'full' ? 'critical' : undefined} color={s === 'closed' ? 'subdued' : undefined}>{note}</s-text>
+                  </s-stack>
+                </s-clickable>
               );
             })}
-          </div>
-          <div className="ao-legend">
-            <span><i style={{ background: '#a7d8bd' }} />{tr('متاح', 'Available')}</span>
-            <span><i style={{ background: '#f2c5c7' }} />{tr('مكتمل', 'Fully booked')}</span>
-            <span><i style={{ background: '#e3e6eb' }} />{tr('لا يوجد توصيل', 'No delivery')}</span>
-          </div>
-        </div>
+          </s-grid>
+        </Stack>
       )}
 
       {date && !needsArea && (
-        <div className="ao-stack">
-          <div className="ao-strong">{dayLabel(date, { weekday: 'long', day: 'numeric', month: 'long' })}</div>
+        <Stack gap="small-300">
+          <Strong>{dayLabel(date, { weekday: 'long', day: 'numeric', month: 'long' })}</Strong>
           {state === 'closed' && (
             <Alert tone="info">{daySlots.length
               ? tr('مواعيد هذا اليوم بدأت بالفعل. اختر يوماً آخر.', 'Today\'s slots have already started. Choose another day.')
@@ -145,45 +145,49 @@ export default function DeliveryPicker({ orderId, canBook, busy, onBook, current
           )}
           {state === 'full' && <Alert tone="warning">{tr('كل مواعيد هذا اليوم محجوزة بالكامل.', 'Every slot on this day is fully booked.')}</Alert>}
           {daySlots.length > 0 && (
-            <div className="ao-slots">
+            <Tiles narrow={1} wide={3}>
               {daySlots.map(s => {
-                const pct = s.capacity ? Math.round((s.booked / s.capacity) * 100) : 100;
                 const selected = slot?.slotId === s.slotId && slot?.date === date;
                 const reason = s.status === 'full' ? tr('مكتمل', 'Fully booked') : s.status === 'started' ? tr('بدأ بالفعل', 'Already started') : null;
                 const isCurrent = current && current.delivery_date === date && Number(current.route_slot_id) === Number(s.slotId);
+                const pct = s.capacity ? Math.round((s.booked / s.capacity) * 100) : 100;
                 return (
-                  <button key={`${s.routeId}-${s.slotId}`} type="button" className={`ao-slot ${selected ? 'is-selected' : ''}`}
-                    disabled={s.status !== 'available' || !canBook || isCurrent}
-                    onClick={() => setSlot({ ...s, date })} aria-pressed={selected}>
-                    <span className="ao-row ao-row--between"><span className="ao-slot__time" dir="ltr">{s.start}–{s.end}</span><span className="ao-badge ao-badge--plain">{s.routeCode}</span></span>
-                    <span className="ao-meter"><i className={pct >= 100 ? 'is-full' : pct >= 75 ? 'is-warn' : ''} style={{ width: `${Math.min(100, pct)}%` }} /></span>
-                    <span className="ao-small ao-muted">
-                      {isCurrent ? tr('الموعد الحالي', 'Current booking') : reason || `${s.remaining} ${tr('من', 'of')} ${s.capacity} ${tr('متاح', 'left')}`}
-                    </span>
-                  </button>
+                  <s-clickable key={`${s.routeId}-${s.slotId}`} disabled={(s.status !== 'available' || !canBook || isCurrent) || undefined}
+                    onClick={() => setSlot({ ...s, date })} border={selected ? 'large-100 strong' : 'base'} borderRadius="base" padding="base"
+                    background={selected ? 'strong' : s.status === 'available' ? 'base' : 'subdued'}>
+                    <s-stack gap="small-200">
+                      <Spread><s-text type="strong">{ltr(`${s.start}–${s.end}`)}</s-text><Badge>{s.routeCode}</Badge></Spread>
+                      <s-text tone={isCurrent ? 'info' : reason ? 'critical' : pct >= 75 ? 'warning' : 'success'}>
+                        {isCurrent ? tr('الموعد الحالي', 'Current booking') : reason || `${s.remaining} ${tr('من', 'of')} ${s.capacity} ${tr('متاح', 'left')}`}
+                      </s-text>
+                    </s-stack>
+                  </s-clickable>
                 );
               })}
-            </div>
+            </Tiles>
           )}
-        </div>
+        </Stack>
       )}
 
       {slot && (
-        <>
-          <Field label={tr('ملاحظات المكالمة (اختياري)', 'Call notes (optional)')}>
-            <Textarea value={notes} onInput={e => setNotes(e.currentTarget.value)} placeholder={tr('مثال: العميل يفضل الاتصال قبل الوصول', 'e.g. customer prefers a call before arrival')} />
-          </Field>
-          <div className="ao-summary">
-            <div>
-              <div className="ao-small" style={{ opacity: .75 }}>{tr('موعد العميل', 'Customer\'s choice')}</div>
-              <div className="ao-strong">{dayLabel(slot.date, { weekday: 'long', day: 'numeric', month: 'short' })} · {ltr(`${slot.start}–${slot.end}`)} · {slot.routeCode}</div>
-            </div>
-            <Button variant="primary" busy={busy} disabled={!canBook} onClick={() => onBook({ areaId: avail.area.id, slotId: slot.slotId, date: slot.date, notes, label: `${slot.date} ${slot.start}–${slot.end} ${slot.routeCode}` })}>
-              {current ? tr('تأكيد الموعد الجديد', 'Confirm new slot') : tr('العميل وافق — احجز', 'Customer agreed — book')}
-            </Button>
-          </div>
-        </>
+        <Stack gap="small-300">
+          <TextField multiline label={tr('ملاحظات المكالمة (اختياري)', 'Call notes (optional)')} value={notes} onValue={setNotes}
+            placeholder={tr('مثال: العميل يفضل الاتصال قبل الوصول', 'e.g. customer prefers a call before arrival')} />
+          <Panel background="strong">
+            <Stack gap="small-300">
+              <Stack gap="none">
+                <Muted>{tr('موعد العميل', 'Customer\'s choice')}</Muted>
+                <Strong>{dayLabel(slot.date, { weekday: 'long', day: 'numeric', month: 'short' })} · {ltr(`${slot.start}–${slot.end}`)} · {slot.routeCode}</Strong>
+              </Stack>
+              <Row justify="end">
+                <Button variant="primary" busy={busy} disabled={!canBook} onClick={() => onBook({ areaId: avail.area.id, slotId: slot.slotId, date: slot.date, notes, label: `${slot.date} ${slot.start}–${slot.end} ${slot.routeCode}` })}>
+                  {current ? tr('تأكيد الموعد الجديد', 'Confirm new slot') : tr('العميل وافق — احجز', 'Customer agreed — book')}
+                </Button>
+              </Row>
+            </Stack>
+          </Panel>
+        </Stack>
       )}
-    </div>
+    </Stack>
   );
 }

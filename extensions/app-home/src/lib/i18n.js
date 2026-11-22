@@ -108,9 +108,11 @@ export const CONTACT_OUTCOMES = [
   { value: 'needs_modification', ar: 'يحتاج تعديل', en: 'Needs modification', tone: 'warning' },
   { value: 'customer_cancelled', ar: 'ألغى العميل', en: 'Cancelled', tone: 'critical' },
 ];
+const OTHER_CONTACT = { not_contacted: ['لم يتم التواصل', 'Not contacted'], answered: ['تم الرد', 'Answered'], busy: ['مشغول', 'Busy'], wrong_number: ['رقم خاطئ', 'Wrong number'], customer_declined: ['رفض العميل', 'Declined'] };
 export const outcomeLabel = v => {
   const o = CONTACT_OUTCOMES.find(x => x.value === v);
-  return o ? tr(o.ar, o.en) : (v || '—');
+  if (o) return tr(o.ar, o.en);
+  return OTHER_CONTACT[v] ? tr(...OTHER_CONTACT[v]) : (v || '—');
 };
 export const outcomeTone = v => CONTACT_OUTCOMES.find(x => x.value === v)?.tone || 'neutral';
 
@@ -221,3 +223,83 @@ export function syncSummary(syncRows) {
   if (syncRows.some(s => s.status === 'pending')) return { tone: 'warning', label: tr('قيد المزامنة', 'Pending') };
   return { tone: 'success', label: tr('متزامن', 'In sync') };
 }
+
+// ---------------------------------------------------------------------------
+// Operations (SOP Part 3): stages, confirmation, SLA, segments, templates
+// ---------------------------------------------------------------------------
+const OPS_STAGES = {
+  created: ['طلب جديد', 'Order created', 'neutral'],
+  confirmation: ['قيد التأكيد', 'In confirmation', 'warning'],
+  confirmed: ['تم التأكيد', 'Confirmed', 'info'],
+  preparing: ['قيد التجهيز', 'Preparing', 'info'],
+  ready: ['جاهز للجدولة', 'Ready to schedule', 'info'],
+  scheduled: ['موعد محدد', 'Scheduled', 'info'],
+  out_for_delivery: ['خرج للتوصيل', 'Out for delivery', 'info'],
+  delivered: ['تم التسليم', 'Delivered', 'success'],
+  failed: ['تعذر التسليم', 'Failed delivery', 'critical'],
+  returned: ['مرتجع', 'Returned', 'critical'],
+  cancel_risk: ['خطر إلغاء', 'Cancellation risk', 'critical'],
+  cancelled: ['ملغي', 'Cancelled', 'critical'],
+  closed: ['مغلق', 'Closed', 'success'],
+};
+export const opsStageLabel = s => (OPS_STAGES[s] ? tr(OPS_STAGES[s][0], OPS_STAGES[s][1]) : '—');
+export const opsStageTone = s => (OPS_STAGES[s] ? OPS_STAGES[s][2] : 'neutral');
+
+const CONFIRMATION = {
+  pending: ['بانتظار التأكيد', 'Awaiting confirmation'],
+  not_reached: ['لم يتم الوصول للعميل', 'Customer not reached'],
+  data_missing: ['بيانات ناقصة', 'Data missing'],
+  confirmed: ['مؤكد', 'Confirmed'],
+  not_required: ['لا يحتاج تأكيد', 'No confirmation needed'],
+};
+export const confirmationLabel = s => (CONFIRMATION[s] ? tr(...CONFIRMATION[s]) : '—');
+
+export const CONFIRM_OUTCOMES = [
+  { value: 'confirmed', ar: 'العميل أكد الطلب', en: 'Customer confirmed', hint_ar: 'كل بنود المراجعة مؤكدة', hint_en: 'Every checklist item verified' },
+  { value: 'not_reached', ar: 'لم يرد', en: 'Not reached', hint_ar: 'مكالمة ← رسالة ← مكالمة ثانية', hint_en: 'Call → message → second call' },
+  { value: 'data_missing', ar: 'بيانات ناقصة', en: 'Data missing', hint_ar: 'هاتف، عنوان، منتج، مستلم، ملاحظة دفع', hint_en: 'Phone, address, product, recipient, payment note' },
+  { value: 'callback', ar: 'طلب معاودة الاتصال', en: 'Asked for a callback', hint_ar: 'حدد الموعد', hint_en: 'Set the time' },
+  { value: 'changed_mind', ar: 'العميل غيّر رأيه / يريد الإلغاء', en: 'Changed mind / wants to cancel', hint_ar: 'يُحوَّل للمشرف (Retention) ولا يُلغى', hint_en: 'Goes to the supervisor (Retention); not cancelled' },
+];
+
+export const CHECKLIST = {
+  customer: ['اسم العميل', 'Customer name'],
+  phone: ['رقم الهاتف', 'Phone number'],
+  address: ['العنوان كامل', 'Full address'],
+  items: ['المنتجات والكميات', 'Products and quantities'],
+  price: ['السعر الإجمالي', 'Total price'],
+  payment: ['طريقة الدفع', 'Payment method'],
+  delivery_expectation: ['توقع التوصيل', 'Delivery expectation'],
+  notes: ['ملاحظات الطلب', 'Order notes'],
+  ready_to_receive: ['جاهز للاستلام', 'Ready to receive'],
+};
+export const MISSING = {
+  phone: ['الهاتف', 'Phone'], address: ['العنوان', 'Address'], product: ['تفاصيل المنتج', 'Product detail'],
+  recipient: ['المستلم', 'Recipient'], payment_note: ['ملاحظة الدفع', 'Payment note'],
+};
+export const SOURCES = {
+  website: ['الموقع', 'Website'], pos: ['POS', 'POS'], branch: ['فرع', 'Branch'], whatsapp: ['واتساب', 'WhatsApp'],
+  hotline: ['الخط الساخن', 'Hotline'], sales: ['المبيعات', 'Sales'], other: ['أخرى', 'Other'],
+};
+export const sourceLabel = s => (SOURCES[s] ? tr(...SOURCES[s]) : '—');
+const SEGMENTS = {
+  lt25k: ['أقل من 25 ألف', 'Under 25k'], '25k_50k': ['25–50 ألف', '25k–50k'], gt50k: ['أكثر من 50 ألف', 'Above 50k'],
+  vip: ['VIP', 'VIP'], b2b: ['B2B', 'B2B'],
+};
+export const segmentLabel = s => (SEGMENTS[s] ? tr(...SEGMENTS[s]) : '—');
+export const isHighValue = s => ['gt50k', 'vip', 'b2b'].includes(s);
+
+const SLA = {
+  on_time: ['في الوقت', 'On time', 'success'], at_risk: ['قارب على التأخير', 'At risk', 'warning'],
+  breached: ['متأخر عن الـSLA', 'SLA breached', 'critical'], done: ['تم', 'Done', 'success'],
+};
+export const slaLabel = s => (SLA[s] ? tr(SLA[s][0], SLA[s][1]) : '—');
+export const slaTone = s => (SLA[s] ? SLA[s][2] : 'neutral');
+
+export const CHANNELS = { call: ['مكالمة', 'Call'], whatsapp: ['واتساب', 'WhatsApp'], message: ['رسالة', 'Message'] };
+
+// Customer-facing message templates (SOP Part 3 §14). Copy only: the app never sends messages.
+export const TEMPLATES = {
+  confirmation: 'أهلاً بحضرتك، معاك فريق الريادة ستور. بنكلم حضرتك لتأكيد الطلب رقم [Order Number]: [Product]. نأكد العنوان وميعاد الاستلام المناسب لحضرتك؟',
+  not_reached: 'أهلاً بحضرتك، حاولنا نتواصل معك لتأكيد طلبك من الريادة ستور. تقدر ترد علينا هنا أو تقولنا أنسب وقت نكلم حضرتك فيه عشان نجهز الشحن.',
+};

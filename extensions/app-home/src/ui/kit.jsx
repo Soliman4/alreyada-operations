@@ -1,206 +1,297 @@
-// Alreyada Operations UI kit (plain elements + design-system CSS).
-import { signal } from '@preact/signals';
+// Alreyada Operations UI kit.
+// App Home renders ONLY Shopify Polaris web components (s-*). Plain HTML elements,
+// class names and CSS are not laid out inside Shopify Admin, so every building
+// block here is a thin wrapper around Polaris components.
+import { Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso';
 import { tr, lang, setLang } from '../lib/i18n.js';
+import { readValue, readChecked } from '../lib/api.js';
 
-// ---------- Icons (inline, currentColor) ----------
-const P = {
-  home: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z',
-  orders: 'M6 3h9l3 3v15H6zM9 9h6M9 13h6M9 17h4',
-  truck: 'M3 6h11v10H3zM14 9h4l3 3v4h-7zM7 19a2 2 0 1 0 0-.01M17 19a2 2 0 1 0 0-.01',
-  team: 'M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20a6.5 6.5 0 0 1 13 0M17 11a3 3 0 1 0 0-6M17.5 14a5 5 0 0 1 4 6',
-  gear: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.8 1.2V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 7 19.8l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 14.2H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.2 7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 9.8 3V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.8 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.8H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1.1z',
-  chevron: 'M9 6l6 6-6 6',
-  back: 'M15 6l-6 6 6 6',
-  menu: 'M4 6h16M4 12h16M4 18h16',
-  close: 'M6 6l12 12M18 6 6 18',
-  check: 'M5 12.5l4.5 4.5L19 7',
-  search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-3.5-3.5',
-  phone: 'M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z',
-  store: 'M4 9l1.5-5h13L20 9M4 9v11h16V9M4 9h16M9 20v-6h6v6',
-  calendar: 'M4 6h16v15H4zM4 10h16M8 3v4M16 3v4',
-  scan: 'M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M7 12h10',
-  inbox: 'M3 13h5l2 3h4l2-3h5M5 5h14l2 8v6H3v-6z',
-  globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18',
-  alert: 'M12 8v5M12 16.5v.01M10.3 3.9 2.6 17.4A2 2 0 0 0 4.3 20.4h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z',
-  external: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
+// ---------- Icons (Polaris icon names) ----------
+const ICONS = {
+  home: 'home', orders: 'order', truck: 'delivery', team: 'person', gear: 'settings',
+  chevron: 'chevron-right', back: 'arrow-left', check: 'check', search: 'search', phone: 'phone',
+  store: 'store', calendar: 'calendar', scan: 'barcode', inbox: 'empty', globe: 'globe',
+  alert: 'alert-triangle', external: 'external', close: 'x', menu: 'menu', refresh: 'refresh', edit: 'edit',
 };
-export function Icon({ name, className = '', size }) {
+export function Icon({ name, tone, size }) {
+  return <s-icon type={ICONS[name] || name} tone={tone} size={size} />;
+}
+
+// ---------- Toast (Shopify Admin toast) ----------
+export function toast(message, isError = false) {
+  if (!message) return;
+  try { shopify.toast.show(String(message), { isError }); } catch { /* preview harness */ }
+}
+
+// ---------- Text ----------
+export const Text = ({ children, strong, tone, subdued, ...rest }) => (
+  <s-text type={strong ? 'strong' : undefined} tone={tone} color={subdued ? 'subdued' : undefined} {...rest}>{children}</s-text>
+);
+export const Muted = ({ children }) => <s-text color="subdued">{children}</s-text>;
+export const Strong = ({ children }) => <s-text type="strong">{children}</s-text>;
+export const P = ({ children, subdued, tone }) => <s-paragraph color={subdued ? 'subdued' : undefined} tone={tone}>{children}</s-paragraph>;
+export const Heading = ({ children }) => <s-heading>{children}</s-heading>;
+
+// ---------- Layout ----------
+export const Stack = ({ children, gap = 'base', ...rest }) => <s-stack gap={gap} {...rest}>{children}</s-stack>;
+export const Row = ({ children, gap = 'small-200', justify, align = 'center', ...rest }) => (
+  <s-stack direction="inline" gap={gap} justifyContent={justify} alignItems={align} {...rest}>{children}</s-stack>
+);
+export const Spread = ({ children, gap = 'small-200' }) => <Row gap={gap} justify="space-between">{children}</Row>;
+export const End = ({ children }) => <Row justify="end">{children}</Row>;
+
+// Responsive grid: one column on phones, `cols` columns when wide enough.
+export function Columns({ children, cols = 2, min = 560, gap = 'base' }) {
+  const wide = Array.from({ length: cols }, () => '1fr').join(' ');
   return (
-    <svg className={className} viewBox="0 0 24 24" width={size || 20} height={size || 20} fill="none" stroke="currentColor"
-      stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d={P[name] || ''} />
-    </svg>
+    <s-query-container>
+      <s-grid gap={gap} gridTemplateColumns={`@container (inline-size > ${min}px) ${wide}, 1fr`}>{children}</s-grid>
+    </s-query-container>
   );
 }
-
-// ---------- Toast ----------
-const toastSignal = signal(null);
-let toastTimer = null;
-export function toast(message) {
-  toastSignal.value = message;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toastSignal.value = null; }, 3200);
-}
-export function ToastHost() {
-  if (!toastSignal.value) return null;
-  return <div className="ao-toast" role="status" aria-live="polite"><div>{toastSignal.value}</div></div>;
-}
-
-// ---------- Primitives ----------
-export function Button({ variant = 'secondary', size, block, busy, disabled, icon, children, onClick, type = 'button', title, ...rest }) {
-  const cls = ['ao-btn', variant !== 'secondary' && `ao-btn--${variant}`, size === 'lg' && 'ao-btn--lg', block && 'ao-btn--block', !children && 'ao-btn--icon'].filter(Boolean).join(' ');
+// Auto-fitting tiles (metrics, choices).
+export function Tiles({ children, gap = 'small-300', narrow = 2, wide = 4 }) {
+  const n = k => Array.from({ length: k }, () => '1fr').join(' ');
   return (
-    <button type={type} className={cls} disabled={disabled || busy} onClick={onClick} title={title} aria-busy={busy ? 'true' : undefined} {...rest}>
-      {busy ? <span className="ao-spinner" aria-hidden="true" /> : icon ? <Icon name={icon} size={18} className={icon === 'chevron' || icon === 'back' ? 'ao-flip' : ''} /> : null}
+    <s-query-container>
+      <s-grid gap={gap} gridTemplateColumns={`@container (inline-size > 560px) ${n(wide)}, ${n(narrow)}`}>{children}</s-grid>
+    </s-query-container>
+  );
+}
+// Direction-aware chevrons (icons are not mirrored automatically).
+export const nextIcon = () => (lang.value === 'ar' ? 'chevron-left' : 'chevron-right');
+export const prevIcon = () => (lang.value === 'ar' ? 'chevron-right' : 'chevron-left');
+
+export const Box = ({ children, padding = 'base', ...rest }) => <s-box padding={padding} {...rest}>{children}</s-box>;
+// Bordered inner panel.
+export const Panel = ({ children, padding = 'base', background }) => (
+  <s-box padding={padding} border="base" borderRadius="base" background={background}>{children}</s-box>
+);
+export const Divider = () => <s-divider />;
+
+// ---------- Controls ----------
+const VARIANTS = {
+  primary: ['primary', undefined], secondary: ['secondary', undefined], plain: ['tertiary', undefined],
+  critical: ['primary', 'critical'], 'danger-plain': ['tertiary', 'critical'], 'danger': ['secondary', 'critical'],
+};
+export function Button({ variant = 'secondary', busy, disabled, icon, children, onClick, type, label, slot, commandFor, command, ...rest }) {
+  const [v, tone] = VARIANTS[variant] || VARIANTS.secondary;
+  return (
+    <s-button variant={v} tone={tone} loading={busy || undefined} disabled={disabled || busy || undefined}
+      icon={icon ? (ICONS[icon] || icon) : undefined} type={type} slot={slot} commandFor={commandFor} command={command}
+      accessibilityLabel={label || rest['aria-label']} onClick={onClick}>
       {children}
-    </button>
+    </s-button>
   );
 }
 
-export function Badge({ tone = 'neutral', plain, children }) {
-  const cls = ['ao-badge', tone !== 'neutral' && `ao-badge--${tone}`, plain && 'ao-badge--plain'].filter(Boolean).join(' ');
-  return <span className={cls}>{children}</span>;
+export function Badge({ tone = 'neutral', children, icon }) {
+  return <s-badge tone={tone === 'neutral' ? undefined : tone} icon={icon ? (ICONS[icon] || icon) : undefined}>{children}</s-badge>;
 }
 
 export function Alert({ tone = 'info', title, children, action }) {
   return (
-    <div className={`ao-alert ao-alert--${tone}`} role={tone === 'critical' ? 'alert' : 'status'}>
-      <div className="ao-alert__body">
-        {title && <div className="ao-strong">{title}</div>}
-        {children}
-      </div>
-      {action}
-    </div>
-  );
-}
-
-export function Card({ title, actions, children, action: isAction, flush, className = '' }) {
-  return (
-    <section className={`ao-card ${isAction ? 'ao-card--action' : ''} ${className}`}>
-      {(title || actions) && (
-        <div className="ao-card__head">
-          {typeof title === 'string' ? <h2>{title}</h2> : title}
-          {actions && <div className="ao-row">{actions}</div>}
-        </div>
-      )}
-      {flush ? children : <div className="ao-card__body">{children}</div>}
-    </section>
-  );
-}
-
-export function Field({ label, hint, children }) {
-  return (
-    <label className="ao-field">
-      {label && <span>{label}</span>}
+    <s-banner tone={tone} heading={title}>
       {children}
-      {hint && <small>{hint}</small>}
-    </label>
+      {action ? <s-box paddingBlockStart="small-200">{action}</s-box> : null}
+    </s-banner>
   );
 }
 
-export function Input(props) { return <input className="ao-input" {...props} />; }
-export function Textarea(props) { return <textarea className="ao-textarea" {...props} />; }
-export function Select({ options, ...props }) {
-  return (
-    <select className="ao-select" {...props}>
-      {options.map(o => <option key={o.value} value={o.value} disabled={o.disabled}>{o.label}</option>)}
-    </select>
-  );
+export function TextField({ label, value, onValue, hint, error, placeholder, multiline, rows = 3, disabled, maxLength, hideLabel, id, onKeyDown, ...rest }) {
+  const common = {
+    label, value, details: hint, error, placeholder, disabled: disabled || undefined, maxLength, id,
+    labelAccessibilityVisibility: hideLabel ? 'exclusive' : undefined,
+    onInput: e => onValue?.(readValue(e)),
+  };
+  if (multiline) return <s-text-area rows={rows} {...common} />;
+  return <s-text-field {...common} onKeyDown={onKeyDown} {...rest} />;
 }
-export function Switch({ checked, onChange, label, disabled }) {
+
+export function DateTimeField({ label, value, onValue, hint }) {
+  // Polaris has no date-time field: a date field plus a time select.
+  const [date = '', time = ''] = (value || '').split('T');
+  const times = [];
+  for (let h = 9; h <= 22; h++) for (const m of ['00', '30']) times.push(`${String(h).padStart(2, '0')}:${m}`);
+  const set = (d, t) => onValue(d ? `${d}T${t || '10:00'}` : '');
   return (
-    <label className="ao-switch">
-      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={e => onChange(e.currentTarget.checked)} />
-      {label && <span>{label}</span>}
-    </label>
+    <Columns cols={2} min={360} gap="small-300">
+      <s-date-field label={label} value={date} details={hint} onChange={e => set(readValue(e), time)} />
+      <Select label={tr('الوقت', 'Time')} value={time || '10:00'} onValue={t => set(date, t)} options={times.map(t => ({ value: t, label: t }))} />
+    </Columns>
   );
 }
 
+export function Select({ label, value, onValue, options, hint, disabled, hideLabel, placeholder }) {
+  return (
+    <s-select label={label} value={value} details={hint} disabled={disabled || undefined} placeholder={placeholder}
+      labelAccessibilityVisibility={hideLabel ? 'exclusive' : undefined} onChange={e => onValue?.(readValue(e))}>
+      {options.map(o => <s-option key={o.value} value={o.value} disabled={o.disabled || undefined} selected={String(o.value) === String(value) || undefined}>{o.label}</s-option>)}
+    </s-select>
+  );
+}
+
+export function Checkbox({ checked, onChange, label, hint, disabled }) {
+  return <s-checkbox label={label} details={hint} checked={checked || undefined} disabled={disabled || undefined} onChange={e => onChange(readChecked(e))} />;
+}
+
+export function Switch({ checked, onChange, label, hint, disabled }) {
+  return <s-switch label={label} details={hint} checked={checked || undefined} disabled={disabled || undefined} onChange={e => onChange(readChecked(e))} />;
+}
+
+// Single choice shown as large options (method, branch, outcome).
+export function ChoiceCards({ label, value, onValue, options, disabled }) {
+  return (
+    <s-choice-list label={label} disabled={disabled || undefined} onChange={e => {
+      const v = e?.currentTarget?.values?.[0] ?? readValue(e);
+      onValue(v);
+    }}>
+      {options.map(o => (
+        <s-choice key={o.value} value={o.value} selected={value === o.value || undefined} disabled={o.disabled || undefined}>
+          {o.label}
+          {o.hint ? <s-text slot="details">{o.hint}</s-text> : null}
+        </s-choice>
+      ))}
+    </s-choice-list>
+  );
+}
+
+// View switcher (replaces tabs): a row of buttons that wraps on phones.
 export function Tabs({ items, value, onChange }) {
   return (
-    <div className="ao-tabs" role="tablist">
+    <s-stack direction="inline" gap="small-200">
       {items.map(item => (
-        <button key={item.value} type="button" role="tab" aria-selected={value === item.value}
-          className={`ao-tab ${value === item.value ? 'is-active' : ''}`} onClick={() => onChange(item.value)}>
-          {item.label}{item.count != null && <span className="ao-tab__count">{item.count}</span>}
-        </button>
+        <s-button key={item.value} variant={value === item.value ? 'primary' : 'secondary'} onClick={() => onChange(item.value)}>
+          {item.label}{item.count != null ? ` (${item.count})` : ''}
+        </s-button>
       ))}
-    </div>
+    </s-stack>
   );
+}
+
+// ---------- Containers ----------
+export function Card({ title, actions, children, padding }) {
+  if (actions) {
+    return (
+      <s-section padding={padding}>
+        <s-stack gap="base">
+          <Spread>{title ? <s-heading>{title}</s-heading> : <s-box />}<Row>{actions}</Row></Spread>
+          {children}
+        </s-stack>
+      </s-section>
+    );
+  }
+  return <s-section heading={title} padding={padding}>{children}</s-section>;
 }
 
 export function Metric({ value, label, tone, onClick }) {
-  const cls = ['ao-metric', tone === 'alert' && Number(value) > 0 && 'ao-metric--alert', Number(value) === 0 && 'ao-metric--quiet'].filter(Boolean).join(' ');
+  const alert = tone === 'alert' && Number(value) > 0;
   return (
-    <button type="button" className={cls} onClick={onClick}>
-      <span className="ao-metric__value">{value}</span>
-      <span className="ao-metric__label">{label}</span>
-    </button>
+    <s-clickable onClick={onClick} border="base" borderRadius="base" padding="base" background={alert ? 'strong' : 'base'} accessibilityLabel={`${label}: ${value}`}>
+      <s-stack gap="small-100">
+        <s-heading>{alert ? <s-text tone="critical">{String(value)}</s-text> : String(value)}</s-heading>
+        <s-text color="subdued">{label}</s-text>
+      </s-stack>
+    </s-clickable>
   );
 }
 
 export function Empty({ icon = 'inbox', title, children }) {
   return (
-    <div className="ao-empty">
-      <Icon name={icon} />
-      {title && <h3>{title}</h3>}
-      {children && <div>{children}</div>}
-    </div>
+    <s-box padding="large-200">
+      <s-stack gap="small-200" alignItems="center">
+        <s-icon type={ICONS[icon] || icon} />
+        {title && <s-heading>{title}</s-heading>}
+        {children ? <s-paragraph color="subdued">{children}</s-paragraph> : null}
+      </s-stack>
+    </s-box>
   );
 }
 
-export function Skeleton({ lines = 3 }) {
+export function Skeleton() {
   return (
-    <div className="ao-stack" aria-busy="true" aria-label={tr('جاري التحميل', 'Loading')}>
-      {Array.from({ length: lines }, (_, i) => <div key={i} className="ao-skel" style={{ height: i === 0 ? '22px' : '14px', width: `${92 - i * 14}%` }} />)}
-    </div>
+    <s-box padding="large">
+      <s-stack alignItems="center"><s-spinner accessibilityLabel={tr('جاري التحميل', 'Loading')} /></s-stack>
+    </s-box>
+  );
+}
+
+// Clickable list row: title line, meta line, chevron.
+export function ListItem({ title, meta, badges, onClick }) {
+  return (
+    <s-clickable onClick={onClick} paddingBlock="small-300" paddingInline="base">
+      <Spread>
+        <s-stack gap="small-100">
+          <Row>{title}{badges}</Row>
+          {meta ? <s-text color="subdued">{meta}</s-text> : null}
+        </s-stack>
+        <s-icon type={nextIcon()} />
+      </Spread>
+    </s-clickable>
+  );
+}
+export function List({ children }) {
+  const items = (Array.isArray(children) ? children.flat() : [children]).filter(Boolean);
+  return (
+    <s-stack gap="none">
+      {items.map((child, i) => <Fragment key={i}>{i > 0 && <s-divider />}{child}</Fragment>)}
+    </s-stack>
+  );
+}
+
+// Key/value rows.
+export function KeyValue({ rows }) {
+  return (
+    <s-stack gap="small-200">
+      {rows.map(([k, v], i) => (
+        <s-grid key={i} gap="small-300" gridTemplateColumns="minmax(90px, 35%) 1fr" alignItems="start">
+          <s-text color="subdued">{k}</s-text>
+          <s-text>{v ?? '—'}</s-text>
+        </s-grid>
+      ))}
+    </s-stack>
   );
 }
 
 export function Steps({ steps }) {
-  const current = steps.find(s => s.state === 'current');
-  const index = steps.indexOf(current);
+  const index = steps.findIndex(s => s.state === 'current');
   return (
-    <div>
-      <div className="ao-steps" aria-label={tr('مراحل الطلب', 'Order progress')}>
+    <s-stack gap="small-200">
+      <s-stack direction="inline" gap="small-200">
         {steps.map((s, i) => (
-          <div key={i} className={`ao-step is-${s.state}`} aria-current={s.state === 'current' ? 'step' : undefined}>
-            <div className="ao-step__bar" />
-            <div className="ao-step__label">{s.state === 'done' ? '✓ ' : ''}{s.label}</div>
-          </div>
+          <s-badge key={i} tone={s.state === 'done' ? 'success' : s.state === 'current' ? 'info' : undefined}
+            icon={s.state === 'done' ? 'check' : s.state === 'current' ? 'circle-dashed' : undefined}>{s.label}</s-badge>
         ))}
-      </div>
-      {current && <div className="ao-steps-caption"><span className="ao-muted">{tr('الخطوة', 'Step')} {index + 1}/{steps.length} · </span><span className="ao-strong">{current.label}</span></div>}
-    </div>
+      </s-stack>
+      {index >= 0 && <s-text color="subdued">{tr('الخطوة', 'Step')} {index + 1}/{steps.length}: {steps[index].label}</s-text>}
+    </s-stack>
   );
 }
 
 // ---------- Overlays ----------
-function useEscape(onClose) {
-  useEffect(() => {
-    const handler = e => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', handler);
-    return () => document.removeEventListener('keydown', handler);
-  }, [onClose]);
-}
-
-export function Modal({ title, children, onClose, actions }) {
-  useEscape(onClose);
+let modalSeq = 0;
+// Mounted while open; shows a Polaris modal and reports when it closes.
+export function Modal({ title, children, onClose, actions, size }) {
   const ref = useRef(null);
-  useEffect(() => { ref.current?.querySelector('input, textarea, select, button')?.focus(); }, []);
+  const [id] = useState(() => `ao-modal-${++modalSeq}`);
+  useEffect(() => {
+    let tries = 0;
+    const open = () => {
+      const el = ref.current;
+      if (el && typeof el.showOverlay === 'function') el.showOverlay();
+      else if (tries++ < 20) setTimeout(open, 25);
+    };
+    open();
+  }, []);
   return (
-    <div className="ao-overlay ao-modal-wrap" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="ao-modal" role="dialog" aria-modal="true" aria-label={title} ref={ref}>
-        <h2>{title}</h2>
-        {children}
-        {actions && <div className="ao-modal__actions">{actions}</div>}
-      </div>
-    </div>
+    <s-modal ref={ref} id={id} heading={title} size={size} onHide={() => onClose()}>
+      <s-stack gap="base">{children}</s-stack>
+      {actions}
+    </s-modal>
   );
 }
-
 // Confirmation for important or irreversible actions. Optional required reason.
 export function Confirm({ title, message, confirmLabel, tone = 'primary', reasonLabel, onConfirm, onClose }) {
   const [reason, setReason] = useState('');
@@ -211,90 +302,39 @@ export function Confirm({ title, message, confirmLabel, tone = 'primary', reason
   }
   return (
     <Modal title={title} onClose={onClose} actions={<>
-      <Button onClick={onClose} disabled={busy}>{tr('رجوع', 'Back')}</Button>
-      <Button variant={tone === 'critical' ? 'critical' : 'primary'} busy={busy} disabled={reasonLabel && !reason.trim()} onClick={go}>{confirmLabel}</Button>
+      <s-button slot="secondary-actions" onClick={onClose} disabled={busy || undefined}>{tr('رجوع', 'Back')}</s-button>
+      <s-button slot="primary-action" variant="primary" tone={tone === 'critical' ? 'critical' : undefined} loading={busy || undefined}
+        disabled={(reasonLabel && !reason.trim()) || busy || undefined} onClick={go}>{confirmLabel}</s-button>
     </>}>
-      {message && <p className="ao-muted" style={{ margin: 0 }}>{message}</p>}
-      {reasonLabel && <div style={{ marginTop: '12px' }}><Field label={reasonLabel}><Textarea value={reason} onInput={e => setReason(e.currentTarget.value)} /></Field></div>}
+      {message && <s-paragraph>{message}</s-paragraph>}
+      {reasonLabel && <TextField label={reasonLabel} value={reason} onValue={setReason} multiline />}
     </Modal>
   );
 }
 
 // ---------- Shell ----------
-export const NAV = [
-  { path: '/', icon: 'home', ar: 'مهامي', en: 'My Work' },
-  { path: '/orders', icon: 'orders', ar: 'الطلبات', en: 'Orders' },
-  { path: '/delivery', icon: 'truck', ar: 'التوصيل', en: 'Delivery' },
-  { path: '/employees', icon: 'team', ar: 'الفريق', en: 'Team' },
-  { path: '/settings', icon: 'gear', ar: 'الإعدادات', en: 'Settings' },
-];
-
-function isEmbedded() {
-  try { return window.top !== window; } catch { return true; }
-}
-
-function NavLinks({ onNavigate }) {
-  const location = useLocation();
-  const active = path => (path === '/' ? location.path === '/' : location.path.startsWith(path));
-  return NAV.map(item => (
-    <a key={item.path} href={item.path} className={active(item.path) ? 'is-active' : ''} aria-current={active(item.path) ? 'page' : undefined}
-      onClick={e => { e.preventDefault(); location.route(item.path); onNavigate?.(); }}>
-      <Icon name={item.icon} />
-      <span>{tr(item.ar, item.en)}</span>
-    </a>
-  ));
-}
-
-export function LanguageToggle() {
+export function LanguageToggle({ slot }) {
   return (
-    <Button variant="plain" icon="globe" onClick={() => setLang(lang.value === 'ar' ? 'en' : 'ar')} aria-label={tr('تغيير اللغة', 'Change language')}>
+    <s-button slot={slot} variant="tertiary" icon="globe" onClick={() => setLang(lang.value === 'ar' ? 'en' : 'ar')}>
       {lang.value === 'ar' ? 'English' : 'العربية'}
-    </Button>
+    </s-button>
   );
 }
 
-// Page frame: header (title, subtitle, actions), responsive navigation.
+// Page frame: Shopify title bar (heading, back, actions) and content stack.
+// Navigation lives in the Shopify Admin sidebar (s-app-nav in AppHome.jsx).
 export function Page({ title, subtitle, back, actions, children }) {
-  const [drawer, setDrawer] = useState(false);
-  const embedded = isEmbedded();
   const location = useLocation();
   return (
-    <div className={`ao-app ${embedded ? 'is-embedded' : 'has-side'}`} dir={lang.value === 'ar' ? 'rtl' : 'ltr'} lang={lang.value}>
-      <aside className="ao-side" aria-label={tr('التنقل', 'Navigation')}>
-        <div className="ao-brand"><span className="ao-brand__mark">ر</span>{tr('عمليات الريادة', 'Alreyada Ops')}</div>
-        <nav className="ao-nav"><NavLinks /></nav>
-      </aside>
-      <main className="ao-main">
-        <div className="ao-container">
-          <header className="ao-topbar">
-            <span className="ao-menu-btn ao-hide-sm"><Button icon="menu" variant="plain" onClick={() => setDrawer(true)} aria-label={tr('القائمة', 'Menu')} /></span>
-            {back && <Button icon="back" variant="plain" onClick={() => location.route(back)} aria-label={tr('رجوع', 'Back')} />}
-            <div className="ao-topbar__title">
-              <h1>{title}</h1>
-              {subtitle && <p>{subtitle}</p>}
-            </div>
-            <div className="ao-topbar__actions">
-              {actions}
-              <LanguageToggle />
-            </div>
-          </header>
-          {children}
-        </div>
-      </main>
-      <nav className="ao-bottom" aria-label={tr('التنقل', 'Navigation')}><NavLinks /></nav>
-      {drawer && (
-        <div className="ao-overlay" onClick={e => { if (e.target === e.currentTarget) setDrawer(false); }}>
-          <div className="ao-drawer" role="dialog" aria-modal="true" aria-label={tr('القائمة', 'Menu')}>
-            <div className="ao-row ao-row--between">
-              <div className="ao-brand"><span className="ao-brand__mark">ر</span>{tr('عمليات الريادة', 'Alreyada Ops')}</div>
-              <Button icon="close" variant="plain" onClick={() => setDrawer(false)} aria-label={tr('إغلاق', 'Close')} />
-            </div>
-            <nav className="ao-nav"><NavLinks onNavigate={() => setDrawer(false)} /></nav>
-          </div>
-        </div>
-      )}
-      <ToastHost />
-    </div>
+    <s-page heading={title} inlineSize="base">
+      {back && <s-button slot="breadcrumb-actions" icon="arrow-left" accessibilityLabel={tr('رجوع', 'Back')} onClick={() => location.route(back)} />}
+      {actions}
+      <LanguageToggle slot="secondary-actions" />
+      <s-stack gap="base">
+        {subtitle ? <s-text color="subdued">{subtitle}</s-text> : null}
+        {children}
+      </s-stack>
+    </s-page>
   );
 }
 
@@ -318,3 +358,5 @@ export function useAction() {
   }
   return { busy, error, setError, run };
 }
+
+export { readValue, readChecked };
