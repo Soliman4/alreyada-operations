@@ -45,3 +45,6 @@ backup-*.sql
 # Local tool state and CLI debug logs
 .wrangler/
 shopify-debug.txt
+
+# Local test databases (delivery-api/test)
+.state/

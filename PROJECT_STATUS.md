@@ -401,3 +401,36 @@ Rollback: Worker → `0697b800`, app → previous version, then `ops/rollback-00
 | Shopify app | `alreyada-checkout-app-24` released: Phase 1 screens plus `orders/create`, `orders/updated`, `orders/cancelled` webhooks, accepted by Shopify |
 
 Rollback: `wrangler rollback 0697b800-5e00-4d31-967b-7dc84e98803d`, release the previous app version, then (only if needed) `d1 execute --remote --file ops/rollback-009.sql`.
+
+## 15. Nile App (handoff v0.5.0): audit done, P0 built locally
+
+Audit and implementation matrix: [docs/NILE_APP_AUDIT.md](docs/NILE_APP_AUDIT.md).
+- **Prototype tests:** 15/15 groups and 21/21 tour steps reproduced.
+- **Feature state:** order intake, confirmation, roles, My Work, delivery calendar, cancellation and settings exist, but with parts missing. The manager board, tickets, returns and refunds, Express booking and trips, and the knowledge base are new work. All other integrations are unverified.
+- **Design limit:** Polaris-only App Home cannot use the navy theme, the Cairo font or a custom sidebar.
+- **Test harness:** restored into `delivery-api/test/`. Run it with `npm test` in `delivery-api`.
+- **Decisions:** the owner decided C1–C16 on 2 Dec 2026 (audit §4).
+
+### P0 result (2 Dec 2026, local and staging only, not in production)
+- **Tests:** 235/235 pass, in four suites: acceptance 59, enhancements 69, phase1 55, nile010 52.
+- **Staging:** Worker `alreyada-delivery-api-staging` (version 9e126a17) and D1 `alreyada-delivery-db-staging`, with schema 001–009. A staging Shopify app on a development store is still needed for its secrets.
+- **Account pin:** the Cloudflare account ID is pinned in `delivery-api/wrangler.jsonc`, so no command can reach another account.
+- **Migration 010** (`migrations/010_nile_roles_permissions.sql`):
+  - 5 new roles and 19 permission keys, granted per Nile docs/04;
+  - only Finance can record refunds;
+  - empty `idempotency_keys` and `outbox` tables.
+- **Rollback and runbook:** `ops/rollback-010.sql` and `ops/release-010.md`. A dry run on a production backup copy matched expectations, and the rollback restored the exact counts.
+- **Worker:** refused permission checks are logged as `permission.rejected`. Transition refusals inside `engine.js` are not logged yet (P1).
+- **Cleanup:** the stray 0-byte files were removed.
+- **Production is unchanged:** Worker 9b995cef, migrations 001–009. Release 010 needs owner approval.
+
+### Staging verification of 010 (2 Dec 2026)
+
+The full results are in [docs/STAGING_REPORT_010.md](docs/STAGING_REPORT_010.md), and the production release pack is `delivery-api/ops/release-010.md`.
+
+- **Staging run:** 010 was applied, rolled back and re-applied on staging, with the matching Worker deploys.
+- **Results:** 18/18 before, 29/29 after, 18/18 after the rollback, 29/29 after re-applying.
+- **Direction (owner, 2 Dec 2026):** Nile App is built inside the existing Alreyada Operations app; there is no staging Shopify app. Local Preview (`delivery-api/test/preview/server.mjs`) runs the real app bundle against the staging Worker with synthetic data.
+- **Local Preview checks:** the role picker lists 12 roles, saving Finance works, a Finance user is refused Team (UI message, and the server returns 403 and logs it), and My Work, Delivery and Settings load in English and Arabic.
+- **Waiting:** release 010 to the existing app needs owner approval.
+- **Production:** unchanged.

@@ -1,0 +1,12 @@
+// Local test Worker: the real source, a throwaway local D1 and the mock Shopify.
+// Used only by `npm test` (test/run.mjs). Never deployed.
+{
+  "name": "alreyada-localtest",
+  "main": "../src/index.js",
+  "compatibility_date": "2026-11-04",
+  "vars": { "SHOPIFY_CLIENT_ID": "460e572f3a8fa90fd5a5885e4077c2f5" },
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "localtest-db", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ]
+}

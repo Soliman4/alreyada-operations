@@ -1247,6 +1247,18 @@ async function requirePermission(request, env, permissionCode) {
   );
 
   if (!allowed) {
+    // Server rule 8: every refused action is logged with its actor.
+    try {
+      const url = new URL(request.url);
+      await logActivity(env.DB, {
+        shop: auth.employee.shop_domain,
+        actorId: auth.employee.id,
+        action: "permission.rejected",
+        entityType: "permission",
+        entityId: permissionCode,
+        metadata: { method: request.method, path: url.pathname },
+      });
+    } catch { /* logging must never change the response */ }
     return {
       response: json({
         success: false,
