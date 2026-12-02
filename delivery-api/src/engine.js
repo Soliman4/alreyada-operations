@@ -79,6 +79,10 @@ const SETTINGS_DEFAULTS = {
   // and the SLA working hours, Cairo time (D9). Friday = 5.
   "ops.value_tags": { vip: "VIP", b2b: "B2B" },
   "ops.hours": { start: "10:00", end: "22:00", closed_days: [5] },
+  // Nile P1 (owner decision): delays are shown as indicators only. No delay
+  // tickets are created and no ticket workflow runs until Phase 2 is activated.
+  // Not settable from the API.
+  "tickets.delay.mode": "indicators",
 };
 
 const ORDER_GID = /^gid:\/\/shopify\/Order\/\d+$/;
@@ -236,6 +240,64 @@ export function createEngine(deps) {
         updated_by_employee_id = excluded.updated_by_employee_id,
         updated_at = CURRENT_TIMESTAMP
     `).bind(shop, key, JSON.stringify(value), employeeId).run();
+  }
+
+  // SLA working hours (Settings › ops.hours) plus the manual holidays that can
+  // still affect an open order (ended at most 60 days ago).
+  async function loadSlaHours(db, shop) {
+    const hours = await getSetting(db, shop, "ops.hours") || SETTINGS_DEFAULTS["ops.hours"];
+    let holidays = [];
+    try {
+      const rows = await db.prepare(`
+        SELECT start_date, end_date FROM ops_holidays WHERE shop_domain = ? AND end_date >= ? ORDER BY start_date
+      `).bind(shop, addDays(cairoDate(), -60)).all();
+      holidays = rows.results || [];
+    } catch { /* table missing before migration 011: no holidays */ }
+    return { ...hours, holidays };
+  }
+
+  // Idempotency (P0 audit finding 1). With an Idempotency-Key header, a repeated
+  // POST returns the stored response instead of acting twice; the same key with a
+  // different body is refused. The key is scoped to the shop and the employee,
+  // and the 011 index makes "no employee" one value, so NULLs cannot slip by.
+  async function idempotent(env, auth, request, route, body, run) {
+    const key = String(request.headers.get("Idempotency-Key") || "").trim();
+    if (!key) return await run();
+    if (!/^[A-Za-z0-9._:-]{8,100}$/.test(key)) return json({ success: false, error: "Invalid Idempotency-Key" }, 400);
+    const shop = auth.employee.shop_domain;
+    const actor = auth.employee.id ?? null;
+    const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${route}\n${JSON.stringify(body || {})}`));
+    const hash = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, "0")).join("");
+    const find = () => env.DB.prepare(`
+      SELECT route, request_hash, status_code, response_json FROM idempotency_keys
+      WHERE shop_domain = ? AND COALESCE(employee_id, 0) = COALESCE(?, 0) AND idem_key = ?
+    `).bind(shop, actor, key).first();
+    let claimed = false;
+    try {
+      const ins = await env.DB.prepare(`
+        INSERT INTO idempotency_keys (shop_domain, employee_id, idem_key, route, request_hash) VALUES (?, ?, ?, ?, ?)
+      `).bind(shop, actor, key, route, hash).run();
+      claimed = Number(ins.meta?.changes || 0) === 1;
+    } catch { claimed = false; /* unique violation: the key exists */ }
+    if (!claimed) {
+      const row = await find();
+      if (!row || row.route !== route || row.request_hash !== hash) {
+        return json({ success: false, error: "This Idempotency-Key was already used for a different request", code: "idempotency_conflict" }, 409);
+      }
+      if (row.status_code == null) return json({ success: false, error: "The same request is still being processed", code: "idempotency_in_progress" }, 409);
+      return new Response(row.response_json, { status: row.status_code, headers: { ...Object.fromEntries(json({}).headers), "Idempotent-Replay": "true" } });
+    }
+    const response = await run();
+    const text = await response.clone().text();
+    if (response.status >= 500) {
+      // Server errors are not stored, so the client can retry with the same key.
+      await env.DB.prepare(`DELETE FROM idempotency_keys WHERE shop_domain = ? AND COALESCE(employee_id, 0) = COALESCE(?, 0) AND idem_key = ?`).bind(shop, actor, key).run();
+    } else {
+      await env.DB.prepare(`
+        UPDATE idempotency_keys SET status_code = ?, response_json = ? WHERE shop_domain = ? AND COALESCE(employee_id, 0) = COALESCE(?, 0) AND idem_key = ?
+      `).bind(response.status, text.slice(0, 20000), shop, actor, key).run();
+    }
+    return response;
   }
 
   async function grantedScopes(db, shop) {
@@ -1790,8 +1852,9 @@ export function createEngine(deps) {
       sections.push({ key: "sync_health", rows: sync.results || [] });
     }
     const counts = Object.fromEntries(sections.filter(s => s.items).map(s => [s.key, s.items.length]));
+    const summary = await myWorkSummary(env, auth, perms, base);
     // Hide empty item sections except summary rows.
-    return json({ success: true, sections: sections.filter(s => s.rows || (s.items && s.items.length)), roleSections: sections.map(s => s.key), counts, now });
+    return json({ success: true, sections: sections.filter(s => s.rows || (s.items && s.items.length)), roleSections: sections.map(s => s.key), counts, summary, now });
   }
 
   // Open, unfulfilled Shopify orders whose stock the warehouse has not confirmed yet
@@ -2147,10 +2210,11 @@ export function createEngine(deps) {
       if (!sync.has(row.shopify_order_id)) sync.set(row.shopify_order_id, []);
       sync.get(row.shopify_order_id).push({ channel: row.channel, status: row.status, mode: row.mode });
     }
-    const hours = await getSetting(db, shop, "ops.hours");
+    const hours = await loadSlaHours(db, shop);
     return new Map((rows.results || []).map(r => [r.shopify_order_id, {
       ...r, sync: sync.get(r.shopify_order_id) || [],
       confirmation: confirmationOf(r), ops_stage: r.ops_stage || deriveOpsStage(r), sla: confirmationSla(r, hours),
+      order_status: orderStatusOf(r), delay: delayOf(r, confirmationSla(r, hours)),
     }]));
   }
 
@@ -2235,14 +2299,22 @@ export function createEngine(deps) {
     const off = cairoOffsetMinutes(new Date(naive - 120 * 60000));
     return naive - off * 60000;
   }
+  // Nile P1: a Cairo date inside any holiday (both ends inclusive) is closed.
+  const localIso = L => `${L.y}-${String(L.m + 1).padStart(2, "0")}-${String(L.d).padStart(2, "0")}`;
+  function isHoliday(L, hours) {
+    const day = localIso(L);
+    return (hours.holidays || []).some(h => day >= h.start_date && day <= h.end_date);
+  }
   function workingDeadline(startMs, minutes, hours) {
     const s = toMinutes(hours.start), e = toMinutes(hours.end);
     const closed = new Set(hours.closed_days || []);
     let t = startMs;
     let remaining = minutes;
-    for (let guard = 0; guard < 40; guard++) {
+    // 400 iterations covers more than a year of closed days (long Eid breaks
+    // plus weekly closed days); the old limit of 40 ended inside long holidays.
+    for (let guard = 0; guard < 400; guard++) {
       const L = cairoLocal(t);
-      if (closed.has(L.dow) || L.min >= e) { t = cairoToUtc(L.y, L.m, L.d + 1, s); continue; }
+      if (closed.has(L.dow) || isHoliday(L, hours) || L.min >= e) { t = cairoToUtc(L.y, L.m, L.d + 1, s); continue; }
       if (L.min < s) { t = cairoToUtc(L.y, L.m, L.d, s); continue; }
       const available = e - L.min;
       if (remaining <= available) return t + remaining * 60000;
@@ -2450,16 +2522,35 @@ export function createEngine(deps) {
     `).bind(shop, orderId).first();
     let step = null;
     let message = "Saved";
+    let exceptionUsed = null;
     const createdMs = dbTime(w.order_created_at) || dbTime(order.createdAt);
 
     switch (outcome) {
       case "confirmed": {
         const checklist = body.checklist && typeof body.checklist === "object" ? body.checklist : {};
         const missing = CHECKLIST_KEYS.filter(k => checklist[k] !== true);
-        if (missing.length) return json({ success: false, error: "Complete every checklist item before confirming", code: "checklist_incomplete", missing }, 400);
+        if (missing.length) {
+          // Nile P1: an approved confirmation exception that covers exactly these
+          // missing items lets the order be confirmed once (then it is "used").
+          const exception = await approvedException(env.DB, shop, orderId);
+          const covered = exception && missing.every(k => (exception.items || []).includes(k));
+          if (!covered) {
+            return json({ success: false, error: "Complete every checklist item before confirming", code: "checklist_incomplete", missing,
+              exception: exception ? { id: exception.id, items: exception.items } : null }, 400);
+          }
+          const used = await env.DB.prepare(`
+            UPDATE approval_requests SET status = 'used', used_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'approved'
+          `).bind(exception.id).run();
+          if (Number(used.meta?.changes || 0) !== 1) return conflict();
+          fields.confirmation_checklist_json = JSON.stringify(Object.fromEntries(CHECKLIST_KEYS.map(k => [k, checklist[k] === true])));
+          fields.confirmation_missing_json = JSON.stringify({ exception_id: exception.id, items: missing });
+          exceptionUsed = exception.id;
+        } else {
+          fields.confirmation_checklist_json = JSON.stringify(Object.fromEntries(CHECKLIST_KEYS.map(k => [k, true])));
+          fields.confirmation_missing_json = null;
+        }
         fields.confirmation_status = "confirmed";
-        fields.confirmation_checklist_json = JSON.stringify(Object.fromEntries(CHECKLIST_KEYS.map(k => [k, true])));
-        fields.confirmation_missing_json = null;
         fields.confirmed_by_employee_id = auth.employee.id;
         fields.confirmed_at = nowIso();
         fields.next_contact_at = null;
@@ -2519,7 +2610,7 @@ export function createEngine(deps) {
       shop, actorId: auth.employee.id, action: "order.confirmation", entityType: "shopify_order", entityId: orderId,
       before: { confirmation: confirmationOf(w) },
       after: { outcome, confirmation: fields.confirmation_status || confirmationOf(w), step, channel, order_source: source },
-      metadata: { missing: fields.confirmation_missing_json ? JSON.parse(fields.confirmation_missing_json) : undefined, notes: notes || undefined },
+      metadata: { missing: fields.confirmation_missing_json ? JSON.parse(fields.confirmation_missing_json) : undefined, notes: notes || undefined, exception_id: exceptionUsed || undefined },
     });
     if (outcome === "changed_mind") {
       await raiseCancelRisk(env, shop, orderId, auth.employee.id, notes, "confirmation");
@@ -2611,12 +2702,12 @@ export function createEngine(deps) {
 
   // Summary for the order workspace.
   async function operationsInfo(env, shop, orderId, w) {
-    const hours = await getSetting(env.DB, shop, "ops.hours");
+    const hours = await loadSlaHours(env.DB, shop);
     const first = await env.DB.prepare(`
       SELECT MIN(created_at) AS first_confirmation_at FROM sales_contact_logs WHERE shop_domain = ? AND shopify_order_id = ? AND purpose = 'confirmation'
     `).bind(shop, orderId).first();
     const events = await env.DB.prepare(`
-      SELECT e.from_stage, e.to_stage, e.reason, e.created_at,
+      SELECT e.from_stage, e.to_stage, e.reason, e.created_at, e.employee_id,
              COALESCE(NULLIF(TRIM(emp.display_name), ''), emp.email, CASE WHEN emp.id IS NOT NULL THEN 'Employee #' || emp.id END) AS actor
       FROM order_stage_events e LEFT JOIN employees emp ON emp.id = e.employee_id
       WHERE e.shop_domain = ? AND e.shopify_order_id = ? ORDER BY e.created_at, e.id
@@ -2635,14 +2726,345 @@ export function createEngine(deps) {
       sla: row ? confirmationSla(row, hours) : null,
       cancelRisk: w ? { open: Number(w.cancel_risk) === 1, reason: w.cancel_risk_reason, at: w.cancel_risk_at, outcome: w.cancel_risk_outcome, resolvedAt: w.cancel_risk_resolved_at } : null,
       shopifyCancelledAt: w?.shopify_cancelled_at || null,
-      stageEvents: events.results || [],
+      stageEvents: (events.results || []).map(e => ({ ...e, source: eventSource(e) })),
+      orderStatus: orderStatusOf(w),
+      delay: row ? delayOf(row, confirmationSla(row, hours)) : null,
+      exception: w ? await openException(env.DB, shop, orderId) : null,
       checklistKeys: CHECKLIST_KEYS, missingFields: MISSING_FIELDS, sources: ORDER_SOURCES,
     };
   }
 
   async function withSla(env, shop, items) {
-    const hours = await getSetting(env.DB, shop, "ops.hours");
-    return items.map(i => ({ ...i, confirmation: confirmationOf(i), sla: confirmationSla(i, hours) }));
+    const hours = await loadSlaHours(env.DB, shop);
+    return items.map(i => {
+      const sla = confirmationSla(i, hours);
+      return { ...i, confirmation: confirmationOf(i), sla, order_status: orderStatusOf(i), delay: delayOf(i, sla) };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Nile P1: order status, journey source, delay indicators, holidays, settings
+  // change log, confirmation-exception approvals, My Work summary, manager board
+  // ---------------------------------------------------------------------------
+
+  const BOOKED_STATUSES = ["gdl_booked", "express_scheduled", "express_ready"];
+
+  // Overall order status (Nile spec): open / closed / cancelled / returning.
+  // Derived from existing columns, so no data migration is needed.
+  function orderStatusOf(w) {
+    if (!w) return "open";
+    if (w.stage === "cancelled" || w.shopify_cancelled_at) return "cancelled";
+    if (w.fulfillment_status === "bosta_returned" || w.ops_stage === "returned") return "returning";
+    if (w.stage === "completed") return "closed";
+    return "open";
+  }
+
+  // Who moved the order into a stage: an employee, Shopify (webhook or poll),
+  // or the system (cron, automatic rules). Derived from order_stage_events.
+  function eventSource(e) {
+    if (e.employee_id) return "employee";
+    const r = String(e.reason || "");
+    if (r === "shopify_order_created" || r === "poll" || r.startsWith("orders/")) return "shopify";
+    return "system";
+  }
+
+  // Delay indicators only (owner decision): nothing is created or escalated.
+  function delayOf(w, sla, today = cairoDate()) {
+    if (!w || ["cancelled", "closed"].includes(orderStatusOf(w))) return { delayed: false, reasons: [], mode: "indicators" };
+    const reasons = [];
+    if (sla && sla.state === "breached") reasons.push("confirmation_sla");
+    if (BOOKED_STATUSES.includes(w.fulfillment_status) && w.delivery_date && w.delivery_date < today) reasons.push("delivery_date_passed");
+    if (w.stage === "awaiting_callback" && w.callback_at && Date.parse(w.callback_at) < Date.now()) reasons.push("callback_overdue");
+    return { delayed: reasons.length > 0, reasons, mode: "indicators" };
+  }
+
+  // ---- Holidays (Settings) --------------------------------------------------
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const realDate = d => DATE_RE.test(d) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`)) && new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) === d;
+  const canViewSettings = perms => perms.has("settings.view") || perms.has("integrations.manage") || perms.has("orders.reassign");
+
+  async function handleHolidaysGet(env, auth, perms) {
+    if (!canViewSettings(perms)) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const rows = await env.DB.prepare(`
+      SELECT id, name, start_date, end_date, updated_at FROM ops_holidays WHERE shop_domain = ? ORDER BY start_date DESC
+    `).bind(shop).all();
+    return json({ success: true, holidays: rows.results || [], hours: await getSetting(env.DB, shop, "ops.hours"), timezone: "Africa/Cairo", canEdit: perms.has("integrations.manage") });
+  }
+
+  async function handleHolidaySave(env, auth, perms, body) {
+    if (!perms.has("integrations.manage")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const action = String(body.action || "");
+    const id = Number(body.id);
+    const load = () => env.DB.prepare(`SELECT id, name, start_date, end_date FROM ops_holidays WHERE id = ? AND shop_domain = ?`).bind(id, shop).first();
+    if (action === "delete") {
+      const before = await load();
+      if (!before) return json({ success: false, error: "Holiday not found" }, 404);
+      await env.DB.prepare(`DELETE FROM ops_holidays WHERE id = ? AND shop_domain = ?`).bind(id, shop).run();
+      await logActivity(env.DB, { shop, actorId: auth.employee.id, action: "settings.holiday_delete", entityType: "holiday", entityId: id, before });
+      return json({ success: true, message: "Holiday deleted" });
+    }
+    if (!["create", "update"].includes(action)) return json({ success: false, error: "action must be create, update or delete" }, 400);
+    const name = cleanText(body.name, 120);
+    const start = String(body.startDate || "");
+    const end = String(body.endDate || body.startDate || "");
+    if (!name) return json({ success: false, error: "Holiday name is required", code: "name_required" }, 400);
+    if (!realDate(start) || !realDate(end)) return json({ success: false, error: "Dates must be valid YYYY-MM-DD", code: "invalid_date" }, 400);
+    if (end < start) return json({ success: false, error: "The end date is before the start date", code: "end_before_start" }, 400);
+    if (addDays(start, 30) < end) return json({ success: false, error: "A holiday can be at most 31 days", code: "too_long" }, 400);
+    const overlap = await env.DB.prepare(`
+      SELECT id, name FROM ops_holidays WHERE shop_domain = ? AND start_date <= ? AND end_date >= ? AND id <> ? LIMIT 1
+    `).bind(shop, end, start, action === "update" ? id : -1).first();
+    if (overlap) return json({ success: false, error: `Overlaps the holiday "${overlap.name}"`, code: "overlap" }, 409);
+    if (action === "create") {
+      const res = await env.DB.prepare(`
+        INSERT INTO ops_holidays (shop_domain, name, start_date, end_date, created_by_employee_id, updated_by_employee_id) VALUES (?, ?, ?, ?, ?, ?)
+      `).bind(shop, name, start, end, auth.employee.id, auth.employee.id).run();
+      const newId = res.meta?.last_row_id;
+      await logActivity(env.DB, { shop, actorId: auth.employee.id, action: "settings.holiday_create", entityType: "holiday", entityId: newId, after: { name, start_date: start, end_date: end } });
+      return json({ success: true, message: "Holiday added", id: newId });
+    }
+    const before = await load();
+    if (!before) return json({ success: false, error: "Holiday not found" }, 404);
+    await env.DB.prepare(`
+      UPDATE ops_holidays SET name = ?, start_date = ?, end_date = ?, updated_by_employee_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND shop_domain = ?
+    `).bind(name, start, end, auth.employee.id, id, shop).run();
+    await logActivity(env.DB, { shop, actorId: auth.employee.id, action: "settings.holiday_update", entityType: "holiday", entityId: id, before, after: { name, start_date: start, end_date: end } });
+    return json({ success: true, message: "Holiday updated" });
+  }
+
+  // ---- Settings change log (reads the existing activity_logs) ---------------
+  async function handleSettingsChanges(env, auth, perms, url) {
+    if (!canViewSettings(perms)) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+    const before = Number(url.searchParams.get("before")) || null;
+    const rows = await env.DB.prepare(`
+      SELECT a.id, a.action, a.entity_type, a.entity_id, a.before_json, a.after_json, a.created_at,
+             COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, CASE WHEN e.id IS NOT NULL THEN 'Employee #' || e.id END) AS actor
+      FROM activity_logs a LEFT JOIN employees e ON e.id = a.actor_employee_id
+      WHERE a.shop_domain = ? AND a.action LIKE 'settings.%' ${before ? "AND a.id < ?" : ""}
+      ORDER BY a.id DESC LIMIT ?
+    `).bind(...(before ? [shop, before, limit] : [shop, limit])).all();
+    const safe = t => { try { return t ? JSON.parse(t) : null; } catch { return null; } };
+    const changes = (rows.results || []).map(r => ({ ...r, before: safe(r.before_json), after: safe(r.after_json), before_json: undefined, after_json: undefined }));
+    return json({ success: true, changes, nextBefore: changes.length === limit ? changes[changes.length - 1].id : null });
+  }
+
+  // ---- Approvals: confirmation exceptions ----------------------------------
+  const parseItems = t => { try { return JSON.parse(t || "{}").items || []; } catch { return []; } };
+  async function approvedException(db, shop, orderId) {
+    const row = await db.prepare(`
+      SELECT id, details_json FROM approval_requests WHERE shop_domain = ? AND shopify_order_id = ? AND kind = 'confirmation_exception' AND status = 'approved'
+    `).bind(shop, orderId).first();
+    return row ? { id: row.id, items: parseItems(row.details_json) } : null;
+  }
+  async function openException(db, shop, orderId) {
+    try {
+      const row = await db.prepare(`
+        SELECT a.id, a.status, a.reason, a.details_json, a.requested_by_employee_id, a.decision_note, a.created_at, a.decided_at,
+               COALESCE(NULLIF(TRIM(r.display_name), ''), r.email) AS requested_by
+        FROM approval_requests a LEFT JOIN employees r ON r.id = a.requested_by_employee_id
+        WHERE a.shop_domain = ? AND a.shopify_order_id = ? AND a.kind = 'confirmation_exception'
+        ORDER BY a.id DESC LIMIT 1
+      `).bind(shop, orderId).first();
+      return row ? { ...row, items: parseItems(row.details_json), details_json: undefined } : null;
+    } catch { return null; }
+  }
+
+  async function handleApprovalsGet(env, auth, perms, url) {
+    if (!perms.has("approvals.decide") && !perms.has("orders.confirm")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const status = String(url.searchParams.get("status") || "pending");
+    if (!["pending", "approved", "rejected", "used", "withdrawn", "all"].includes(status)) return json({ success: false, error: "Unknown status" }, 400);
+    const deciders = perms.has("approvals.decide");
+    const where = [`a.shop_domain = ?`];
+    const params = [shop];
+    if (status !== "all") { where.push(`a.status = ?`); params.push(status); }
+    if (!deciders) { where.push(`a.requested_by_employee_id = ?`); params.push(auth.employee.id); }
+    const rows = await env.DB.prepare(`
+      SELECT a.id, a.kind, a.shopify_order_id, a.order_name, a.details_json, a.reason, a.status, a.decision_note,
+             a.requested_by_employee_id, a.decided_by_employee_id, a.created_at, a.decided_at, a.used_at,
+             COALESCE(NULLIF(TRIM(r.display_name), ''), r.email, 'Employee #' || r.id) AS requested_by,
+             COALESCE(NULLIF(TRIM(d.display_name), ''), d.email, CASE WHEN d.id IS NOT NULL THEN 'Employee #' || d.id END) AS decided_by
+      FROM approval_requests a
+      LEFT JOIN employees r ON r.id = a.requested_by_employee_id
+      LEFT JOIN employees d ON d.id = a.decided_by_employee_id
+      WHERE ${where.join(" AND ")} ORDER BY a.created_at, a.id LIMIT 100
+    `).bind(...params).all();
+    const me = auth.employee.id;
+    return json({
+      success: true,
+      approvals: (rows.results || []).map(r => ({ ...r, items: parseItems(r.details_json), details_json: undefined,
+        canDecide: deciders && r.status === "pending" && r.requested_by_employee_id !== me })),
+    });
+  }
+
+  async function handleApprovalSave(env, auth, perms, body) {
+    const shop = auth.employee.shop_domain;
+    const me = auth.employee.id;
+    const action = String(body.action || "");
+    if (action === "request") {
+      if (!perms.has("orders.confirm")) return forbidden();
+      const orderId = String(body.orderId || "");
+      if (!ORDER_GID.test(orderId)) return json({ success: false, error: "A valid Shopify orderId is required" }, 400);
+      const denied = perms.has("orders.reassign") ? null : await ownsOrReassign(env, auth, perms, orderId);
+      if (denied) return denied;
+      const items = Array.isArray(body.items) ? [...new Set(body.items.map(String))] : [];
+      if (!items.length || !items.every(k => CHECKLIST_KEYS.includes(k))) {
+        return json({ success: false, error: "Choose the checklist items the exception covers", code: "items_required", checklistKeys: CHECKLIST_KEYS }, 400);
+      }
+      const reason = cleanText(body.reason, 1000);
+      if (!reason || reason.length < 3) return json({ success: false, error: "Write the reason for the exception", code: "reason_required" }, 400);
+      const w = await loadWorkflowRow(env.DB, shop, orderId);
+      if (!w) return json({ success: false, error: "Open the order first", code: "no_workflow" }, 409);
+      if (w.stage === "cancelled" || w.shopify_cancelled_at) return json({ success: false, error: "This order is cancelled" }, 409);
+      if (isConfirmed(w)) return json({ success: false, error: "This order is already confirmed", code: "already_confirmed" }, 409);
+      try {
+        const res = await env.DB.prepare(`
+          INSERT INTO approval_requests (shop_domain, kind, shopify_order_id, order_name, details_json, reason, requested_by_employee_id)
+          VALUES (?, 'confirmation_exception', ?, ?, ?, ?, ?)
+        `).bind(shop, orderId, w.order_name || null, JSON.stringify({ items }), reason, me).run();
+        const id = res.meta?.last_row_id;
+        await logActivity(env.DB, { shop, actorId: me, action: "approval.request", entityType: "approval_request", entityId: id, after: { kind: "confirmation_exception", orderId, items }, metadata: { reason } });
+        return json({ success: true, message: "Exception sent for approval", id });
+      } catch (error) {
+        if (/UNIQUE/i.test(String(error?.message))) return json({ success: false, error: "This order already has an open exception request", code: "exception_open" }, 409);
+        throw error;
+      }
+    }
+    const id = Number(body.id);
+    const row = Number.isInteger(id) ? await env.DB.prepare(`SELECT * FROM approval_requests WHERE id = ? AND shop_domain = ?`).bind(id, shop).first() : null;
+    if (!row) return json({ success: false, error: "Approval request not found" }, 404);
+    if (action === "withdraw") {
+      if (row.requested_by_employee_id !== me) return forbidden("Only the requester can withdraw this request");
+      if (row.status !== "pending") return json({ success: false, error: "Only a pending request can be withdrawn" }, 409);
+      await env.DB.prepare(`UPDATE approval_requests SET status = 'withdrawn', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'`).bind(id).run();
+      await logActivity(env.DB, { shop, actorId: me, action: "approval.withdraw", entityType: "approval_request", entityId: id });
+      return json({ success: true, message: "Request withdrawn" });
+    }
+    if (action !== "decide") return json({ success: false, error: "action must be request, decide or withdraw" }, 400);
+    if (!perms.has("approvals.decide")) return forbidden();
+    // Server rule: the approver is never the requester (also a CHECK in 011).
+    if (row.requested_by_employee_id === me) return forbidden("You cannot decide your own request");
+    const decision = String(body.decision || "");
+    if (!["approved", "rejected"].includes(decision)) return json({ success: false, error: "decision must be approved or rejected" }, 400);
+    const note = cleanText(body.note, 500);
+    if (decision === "rejected" && !note) return json({ success: false, error: "Write why the request is rejected", code: "note_required" }, 400);
+    const res = await env.DB.prepare(`
+      UPDATE approval_requests SET status = ?, decided_by_employee_id = ?, decision_note = ?, decided_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = 'pending'
+    `).bind(decision, me, note || null, id).run();
+    if (Number(res.meta?.changes || 0) !== 1) return json({ success: false, error: "This request was already decided", code: "already_decided" }, 409);
+    await logActivity(env.DB, { shop, actorId: me, action: `approval.${decision}`, entityType: "approval_request", entityId: id,
+      before: { status: "pending" }, after: { status: decision }, metadata: { orderId: row.shopify_order_id, note: note || undefined } });
+    return json({ success: true, message: decision === "approved" ? "Exception approved" : "Exception rejected" });
+  }
+
+  // ---- My Work summary counts ----------------------------------------------
+  async function myWorkSummary(env, auth, perms, base) {
+    const shop = auth.employee.shop_domain;
+    const me = auth.employee.id;
+    const mine = await withSla(env, shop, await queue(env.DB, `${base} AND oa.assigned_employee_id = ? AND w.stage NOT IN ('cancelled','completed') AND w.shopify_cancelled_at IS NULL`, [shop, me]));
+    let pendingApprovals = 0;
+    try {
+      const q = perms.has("approvals.decide")
+        ? env.DB.prepare(`SELECT COUNT(*) AS n FROM approval_requests WHERE shop_domain = ? AND status = 'pending' AND requested_by_employee_id <> ?`).bind(shop, me)
+        : env.DB.prepare(`SELECT COUNT(*) AS n FROM approval_requests WHERE shop_domain = ? AND status = 'pending' AND requested_by_employee_id = ?`).bind(shop, me);
+      pendingApprovals = Number((await q.first())?.n || 0);
+    } catch { pendingApprovals = 0; }
+    return {
+      assigned: mine.length,
+      overdue: mine.filter(i => i.delay?.delayed).length,
+      dueSoon: mine.filter(i => !i.delay?.delayed && i.sla?.state === "at_risk").length,
+      highPriority: mine.filter(i => i.sla?.priority === "P1").length,
+      pendingApprovals,
+      pendingApprovalsScope: perms.has("approvals.decide") ? "to_decide" : "mine",
+      tickets: null, // Tickets arrive in Phase 2.
+    };
+  }
+
+  // ---- Manager board ----------------------------------------------------------
+  const BOARD_COLUMNS = ["created", "confirmation", "confirmed", "preparing", "ready", "scheduled", "delivered", "failed", "cancel_risk"];
+  async function handleBoard(env, auth, perms, url) {
+    if (!perms.has("board.view")) return forbidden();
+    const shop = auth.employee.shop_domain;
+    const today = cairoDate();
+    const q = cleanText(url.searchParams.get("q"), 80);
+    const method = String(url.searchParams.get("method") || "");
+    if (method && !["pickup", "gdl", "express"].includes(method)) return json({ success: false, error: "Unknown method" }, 400);
+    const where = [`w.shop_domain = ?`];
+    const params = [shop];
+    if (method) { where.push(`w.fulfillment_type = ?`); params.push(method); }
+    if (q) {
+      // Order number or the customer phone/name the confirmation desk recorded.
+      where.push(`(w.order_name LIKE ? OR w.shopify_order_id LIKE ?)`);
+      params.push(`%${q.replace(/^#/, "")}%`, `%${q}%`);
+    }
+    const rows = (await env.DB.prepare(`
+      SELECT w.shopify_order_id, w.order_name, w.stage, w.contact_status, w.callback_at, w.fulfillment_type, w.fulfillment_status,
+             w.stock_status, w.confirmation_status, w.contact_attempts, w.order_created_at, w.created_at, w.order_value_segment,
+             w.order_source, w.ops_stage, w.cancel_risk, w.shopify_cancelled_at, w.order_total, w.order_currency, w.updated_at,
+             oa.assigned_employee_id,
+             COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, CASE WHEN e.id IS NOT NULL THEN 'Employee #' || e.id END) AS owner_name,
+             b.delivery_date,
+             (SELECT MIN(l.created_at) FROM sales_contact_logs l WHERE l.shop_domain = w.shop_domain AND l.shopify_order_id = w.shopify_order_id AND l.purpose = 'confirmation') AS first_confirmation_at
+      FROM sales_order_workflows w
+      LEFT JOIN order_assignments oa ON oa.shop_domain = w.shop_domain AND oa.shopify_order_id = w.shopify_order_id
+      LEFT JOIN employees e ON e.id = oa.assigned_employee_id
+      LEFT JOIN delivery_bookings b ON b.shop_domain = w.shop_domain AND b.shopify_order_id = w.shopify_order_id AND b.status <> 'cancelled'
+      WHERE ${where.join(" AND ")} AND w.stage NOT IN ('cancelled','completed') AND w.shopify_cancelled_at IS NULL
+      ORDER BY COALESCE(w.order_created_at, w.created_at) LIMIT 2000
+    `).bind(...params).all()).results || [];
+    const items = await withSla(env, shop, rows);
+    for (const i of items) i.ops_stage = i.ops_stage || deriveOpsStage(i);
+    const by = stage => items.filter(i => i.ops_stage === stage);
+    const awaitingConfirmation = items.filter(i => ["pending", "data_missing", "not_reached"].includes(i.confirmation) && Number(i.cancel_risk) !== 1);
+    // Today in Cairo, as UTC bounds, for "delivered today".
+    const [y, m, d] = today.split("-").map(Number);
+    const fromUtc = new Date(cairoToUtc(y, m - 1, d, 0)).toISOString().replace("T", " ").slice(0, 19);
+    const toUtc = new Date(cairoToUtc(y, m - 1, d + 1, 0)).toISOString().replace("T", " ").slice(0, 19);
+    const deliveredToday = await env.DB.prepare(`
+      SELECT COUNT(DISTINCT shopify_order_id) AS n FROM order_stage_events WHERE shop_domain = ? AND to_stage = 'delivered' AND created_at >= ? AND created_at < ?
+    `).bind(shop, fromUtc, toUtc).first();
+    const deliveryToday = await env.DB.prepare(`
+      SELECT COUNT(*) AS n FROM delivery_bookings WHERE shop_domain = ? AND delivery_date = ? AND status <> 'cancelled'
+    `).bind(shop, today).first();
+    const workload = (await env.DB.prepare(`
+      SELECT e.id, COALESCE(NULLIF(TRIM(e.display_name), ''), e.email, 'Employee #' || e.id) AS display_name, r.code AS role_code
+      FROM employees e JOIN roles r ON r.id = e.role_id WHERE e.shop_domain = ? AND e.status = 'active' ORDER BY display_name
+    `).bind(shop).all()).results || [];
+    const load = new Map(workload.map(w => [w.id, { ...w, open: 0, delayed: 0 }]));
+    for (const i of items) {
+      const row = load.get(i.assigned_employee_id);
+      if (row) { row.open++; if (i.delay?.delayed) row.delayed++; }
+    }
+    const slaCount = state => awaitingConfirmation.filter(i => i.sla?.state === state).length;
+    const brief = i => ({
+      shopify_order_id: i.shopify_order_id, order_name: i.order_name, fulfillment_type: i.fulfillment_type,
+      owner_name: i.owner_name, delivery_date: i.delivery_date, confirmation: i.confirmation,
+      sla: i.sla ? { state: i.sla.state, priority: i.sla.priority } : null, delay: i.delay, order_total: i.order_total, order_currency: i.order_currency,
+    });
+    return json({
+      success: true, today, filters: { q, method: method || null },
+      kpis: {
+        open: items.length,
+        awaitingConfirmation: awaitingConfirmation.length,
+        awaitingStock: by("confirmed").length,
+        awaitingPreparation: by("preparing").length,
+        delayed: items.filter(i => i.delay?.delayed).length,
+        deliveryToday: Number(deliveryToday?.n || 0),
+        deliveredToday: Number(deliveredToday?.n || 0),
+        cancellationRequests: items.filter(i => Number(i.cancel_risk) === 1).length,
+        returnRequests: null, // Returns arrive in Phase 3.
+      },
+      sla: { onTime: slaCount("on_time"), atRisk: slaCount("at_risk"), breached: slaCount("breached") },
+      columns: BOARD_COLUMNS.map(key => { const list = by(key); return { key, count: list.length, items: list.slice(0, 25).map(brief) }; }),
+      workload: Array.from(load.values()).filter(w => w.open > 0 || ["sales", "retention", "supervisor"].includes(w.role_code)),
+      truncated: rows.length === 2000,
+      delayMode: "indicators",
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -2676,8 +3098,15 @@ export function createEngine(deps) {
     if (path === "/api/settings/branches/refresh" && method === "POST") return await handleBranchesRefresh(env, auth, perms);
     if (path === "/api/settings/branches" && method === "POST") return await handleBranchSave(env, auth, perms, body);
     if (path === "/api/sync/retry" && method === "POST") return await handleSyncRetry(env, auth, perms, body);
-    if (path === "/api/orders/confirmation" && method === "POST") return await handleConfirmation(env, auth, perms, body);
+    if (path === "/api/orders/confirmation" && method === "POST") return await idempotent(env, auth, request, path, body, () => handleConfirmation(env, auth, perms, body));
     if (path === "/api/orders/cancel-risk" && method === "POST") return await handleCancelRisk(env, auth, perms, body);
+    // Nile P1
+    if (path === "/api/settings/holidays" && method === "GET") return await handleHolidaysGet(env, auth, perms);
+    if (path === "/api/settings/holidays" && method === "POST") return await idempotent(env, auth, request, path, body, () => handleHolidaySave(env, auth, perms, body));
+    if (path === "/api/settings/changes" && method === "GET") return await handleSettingsChanges(env, auth, perms, url);
+    if (path === "/api/approvals" && method === "GET") return await handleApprovalsGet(env, auth, perms, url);
+    if (path === "/api/approvals" && method === "POST") return await idempotent(env, auth, request, path, body, () => handleApprovalSave(env, auth, perms, body));
+    if (path === "/api/board" && method === "GET") return await handleBoard(env, auth, perms, url);
     return json({ success: false, error: "Route not found" }, 404);
   }
 
@@ -2722,4 +3151,5 @@ export const ENGINE_PATHS = new Set([
   "/api/settings", "/api/settings/rates/refresh", "/api/settings/rates",
   "/api/settings/branches/refresh", "/api/settings/branches", "/api/sync/retry",
   "/api/orders/confirmation", "/api/orders/cancel-risk",
+  "/api/settings/holidays", "/api/settings/changes", "/api/approvals", "/api/board",
 ]);

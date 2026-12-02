@@ -124,7 +124,7 @@ export const ROLES = [
   { value: 'branch_staff', ar: 'موظف فرع', en: 'Branch Staff' },
   { value: 'delivery_manager', ar: 'فريق الشحن', en: 'Shipping Team' },
   { value: 'driver', ar: 'سائق (Shipday)', en: 'Driver (Shipday)' },
-  { value: 'retention', ar: 'مرهم العملاء', en: 'Resolution & Retention' },
+  { value: 'retention', ar: 'الاحتفاظ بالعملاء', en: 'Resolution & Retention' },
   { value: 'purchasing', ar: 'المشتريات', en: 'Purchasing' },
   { value: 'finance', ar: 'المالية', en: 'Finance' },
   { value: 'sales_manager', ar: 'مدير المبيعات', en: 'Sales Manager' },
