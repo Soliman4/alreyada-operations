@@ -2,6 +2,7 @@ import { render } from 'preact';
 import { LocationProvider, ErrorBoundary, Router, Route } from 'preact-iso';
 
 import MyWorkPage from './pages/MyWorkPage.jsx';
+import BoardPage from './pages/BoardPage.jsx';
 import OrdersPage from './pages/OrdersPage.jsx';
 import OrderWorkspace from './pages/OrderWorkspace.jsx';
 import DeliveryPage from './pages/DeliveryPage.jsx';
@@ -21,6 +22,7 @@ function App() {
       {/* Shopify Admin sidebar navigation */}
       <s-app-nav>
         <s-link href="/">مهامي · My Work</s-link>
+        <s-link href="/board">لوحة المدير · Manager board</s-link>
         <s-link href="/orders">الطلبات · Orders</s-link>
         <s-link href="/delivery">التوصيل · Delivery</s-link>
         <s-link href="/employees">الفريق · Team</s-link>
@@ -29,6 +31,7 @@ function App() {
       <ErrorBoundary>
         <Router>
           <Route path="/" component={MyWorkPage} />
+          <Route path="/board" component={BoardPage} />
           <Route path="/orders" component={OrdersPage} />
           <Route path="/orders/:id" component={OrderWorkspace} />
           <Route path="/delivery" component={DeliveryPage} />

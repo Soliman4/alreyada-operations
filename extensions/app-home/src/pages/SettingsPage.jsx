@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso';
 import { api, post, orderNumericId } from '../lib/api.js';
 import { tr, ltr, formatDate, FULFILLMENT_TYPES } from '../lib/i18n.js';
+import { HolidaysCard, SettingsChangeLog } from './SettingsHolidays.jsx';
 import { Page, Card, Button, Badge, Alert, TextField, Select, Switch, Checkbox, Empty, Skeleton, Confirm, useAction, Stack, Row, Spread, End, Columns, Panel, Muted, Strong, P } from '../ui/kit.jsx';
 
 const MODES = [
@@ -28,6 +29,7 @@ export default function SettingsPage() {
   const [confirm, setConfirm] = useState(null);
   const [nonce, setNonce] = useState(0); // remounts switches after a cancelled confirmation
   const [ops, setOps] = useState(null);
+  const [logKey, setLogKey] = useState(0); // refreshes the change log after a save
   const action = useAction();
 
   async function load() {
@@ -41,7 +43,7 @@ export default function SettingsPage() {
     } catch (e) { setError(e.message); }
   }
   useEffect(() => { load(); }, []);
-  const run = async (key, fn, opts) => { const r = await action.run(key, fn, opts); if (r && !r.error) await load(); return r; };
+  const run = async (key, fn, opts) => { const r = await action.run(key, fn, opts); if (r && !r.error) { await load(); setLogKey(k => k + 1); } return r; };
 
   if (!data) return <Page title={tr('الإعدادات', 'Settings')}>{error ? <Alert tone="critical">{error}</Alert> : <Card><Skeleton /></Card>}</Page>;
   const canEdit = data.canEdit;
@@ -113,6 +115,8 @@ export default function SettingsPage() {
           </Stack>
         </Card>
       )}
+
+      <HolidaysCard onSaved={() => setLogKey(k => k + 1)} />
 
       <Card title={tr('طرق التسليم عند الدفع', 'Checkout fulfillment methods')} actions={canEdit && <Button variant="plain" icon="refresh" busy={action.busy === 'rates'} onClick={() => run('rates', () => post('/api/settings/rates/refresh', {}))}>{tr('تحديث من الطلبات', 'Refresh from orders')}</Button>}>
         <Stack>
@@ -214,6 +218,7 @@ export default function SettingsPage() {
           onConfirm={() => run('mode', () => post('/api/settings', { key: confirm.key, value: confirm.value }))}
           onClose={() => { setConfirm(null); setNonce(n => n + 1); }} />
       )}
+      <SettingsChangeLog refreshKey={logKey} />
     </Page>
   );
 }

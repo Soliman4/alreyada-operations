@@ -308,3 +308,49 @@ export const TEMPLATES = {
   confirmation: 'أهلاً بحضرتك، معاك فريق الريادة ستور. بنكلم حضرتك لتأكيد الطلب رقم [Order Number]: [Product]. نأكد العنوان وميعاد الاستلام المناسب لحضرتك؟',
   not_reached: 'أهلاً بحضرتك، حاولنا نتواصل معك لتأكيد طلبك من الريادة ستور. تقدر ترد علينا هنا أو تقولنا أنسب وقت نكلم حضرتك فيه عشان نجهز الشحن.',
 };
+
+// ---------------------------------------------------------------------------
+// Nile P1: order status, journey source, delay indicators, approvals, board
+// ---------------------------------------------------------------------------
+const ORDER_STATUS = {
+  open: ['مفتوح', 'Open', 'info'], closed: ['مقفول', 'Closed', 'success'],
+  cancelled: ['ملغي', 'Cancelled', 'critical'], returning: ['جاري الإرجاع', 'Return in progress', 'warning'],
+};
+export const orderStatusLabel = s => (ORDER_STATUS[s] ? tr(ORDER_STATUS[s][0], ORDER_STATUS[s][1]) : '—');
+export const orderStatusTone = s => (ORDER_STATUS[s] ? ORDER_STATUS[s][2] : 'neutral');
+
+const EVENT_SOURCES = { employee: ['موظف', 'Employee'], shopify: ['Shopify', 'Shopify'], system: ['النظام', 'System'] };
+export const eventSourceLabel = s => (EVENT_SOURCES[s] ? tr(...EVENT_SOURCES[s]) : '—');
+
+const DELAY_REASONS = {
+  confirmation_sla: ['مهلة التأكيد عدّت', 'Confirmation SLA passed'],
+  delivery_date_passed: ['ميعاد التوصيل عدّى من غير نتيجة', 'Delivery date passed without a result'],
+  callback_overdue: ['معاودة الاتصال متأخرة', 'Callback overdue'],
+};
+export const delayReasonLabel = r => (DELAY_REASONS[r] ? tr(...DELAY_REASONS[r]) : r);
+export const delayText = d => (d?.delayed ? d.reasons.map(delayReasonLabel).join(tr('، ', ', ')) : '');
+
+const APPROVAL_STATUS = {
+  pending: ['مستني الموافقة', 'Awaiting approval', 'attention'], approved: ['اتوافق عليه', 'Approved', 'success'],
+  rejected: ['اترفض', 'Rejected', 'critical'], used: ['اتستخدم في التأكيد', 'Used for confirmation', 'neutral'],
+  withdrawn: ['اتسحب', 'Withdrawn', 'neutral'],
+};
+export const approvalStatusLabel = s => (APPROVAL_STATUS[s] ? tr(APPROVAL_STATUS[s][0], APPROVAL_STATUS[s][1]) : s);
+export const approvalStatusTone = s => (APPROVAL_STATUS[s] ? APPROVAL_STATUS[s][2] : 'neutral');
+export const checklistLabel = k => (CHECKLIST[k] ? tr(...CHECKLIST[k]) : k);
+
+const SETTING_NAMES = {
+  'ops.hours': ['أوقات العمل', 'Working hours'], 'ops.value_tags': ['تاجات VIP و B2B', 'VIP and B2B tags'],
+  'sync.tags.mode': ['مزامنة التاجات', 'Tag sync'], 'sync.note.mode': ['مزامنة الملاحظة', 'Note sync'],
+  'sync.pickup.mode': ['مزامنة الاستلام من الفرع', 'Pickup sync'], 'sync.delivery.mode': ['تنفيذ الطلب عند التسليم', 'Fulfil on Delivered'],
+  'shipday.import_categories': ['فئات Shipday', 'Shipday categories'], 'pickup.notify_on_collect': ['إشعار الاستلام', 'Collection notice'],
+  shipping_rate_mappings: ['ربط طرق الدفع', 'Rate mapping'],
+};
+const SETTING_ACTIONS = {
+  'settings.update': ['تعديل إعداد', 'Setting changed'], 'settings.holiday_create': ['إضافة إجازة', 'Holiday added'],
+  'settings.holiday_update': ['تعديل إجازة', 'Holiday changed'], 'settings.holiday_delete': ['حذف إجازة', 'Holiday deleted'],
+  'settings.rates_refresh': ['تحديث طرق الدفع', 'Rates refreshed'], 'settings.rate_map': ['ربط طريقة دفع', 'Rate mapped'],
+  'settings.branch': ['تعديل فرع', 'Branch changed'], 'settings.locations_sync': ['مزامنة الفروع', 'Branches synced'],
+};
+export const settingName = k => (SETTING_NAMES[k] ? tr(...SETTING_NAMES[k]) : k);
+export const settingActionLabel = a => (SETTING_ACTIONS[a] ? tr(...SETTING_ACTIONS[a]) : a);
