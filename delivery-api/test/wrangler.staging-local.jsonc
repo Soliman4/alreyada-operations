@@ -1,0 +1,13 @@
+// LOCAL dry run of the staging release (test/staging-dryrun.mjs). Never deployed,
+// never remote: a throwaway local D1 and the real Worker source, configured like the
+// staging environment in ../wrangler.jsonc (APP_ENV staging, own client ID, no cron).
+{
+  "name": "alreyada-staging-dryrun",
+  "main": "../src/index.js",
+  "compatibility_date": "2026-11-04",
+  "vars": { "SHOPIFY_CLIENT_ID": "staging-placeholder-not-a-shopify-app", "APP_ENV": "staging" },
+  "triggers": { "crons": [] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "staging-dryrun-db", "database_id": "22222222-2222-2222-2222-222222222222", "migrations_dir": "../migrations" }
+  ]
+}

@@ -13,12 +13,15 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { stagingConfig } from "../staging-sql.mjs";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const BUNDLE = path.join(DIR, "..", "..", "..", "extensions", "app-home", "dist", "app-home.js");
 const STAGING = "https://alreyada-delivery-api-staging.alreadydeliveryeg.workers.dev";
 const SHOP = "nile-staging-fixture.myshopify.com";
-const AUD = "460e572f3a8fa90fd5a5885e4077c2f5";
+// Audience = the staging Worker's own SHOPIFY_CLIENT_ID (never production's);
+// stagingConfig() stops here if staging and production are not separate.
+const AUD = stagingConfig().stagingClientId;
 const USERS = { admin: "9001", supervisor: "9002", sales: "9003", warehouse: "9004", branch: "9005", shipping: "9006", driver: "9007", suspended: "9008", roletest: "9009" };
 const KEY = fs.readFileSync(process.env.STAGING_SIGNING_KEY_FILE, "utf8").trim();
 const PORT = Number(process.env.PORT || 8800);

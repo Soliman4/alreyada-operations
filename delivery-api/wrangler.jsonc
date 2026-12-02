@@ -26,11 +26,16 @@
     "staging": {
       "name": "alreyada-delivery-api-staging",
       "vars": {
-        "SHOPIFY_CLIENT_ID": "460e572f3a8fa90fd5a5885e4077c2f5",
+        // Never the production client ID: with it, the staging Worker refuses every
+        // session token (src/env-guards.js). Replace this placeholder with the real
+        // staging Shopify app's client ID when one exists, then redeploy staging.
+        "SHOPIFY_CLIENT_ID": "staging-placeholder-not-a-shopify-app",
         "APP_ENV": "staging"
       },
+      // No cron on staging: the scheduled handler would run Shopify sync jobs and the
+      // order poll. The Worker also skips scheduled work when APP_ENV is staging.
       "triggers": {
-        "crons": ["*/5 * * * *"]
+        "crons": []
       },
       "d1_databases": [
         {

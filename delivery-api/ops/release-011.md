@@ -1,7 +1,8 @@
 # Release 011 (Nile P1): production release pack
 
 **Status:** built and tested locally (`npm test`: 5 suites). **Not run on staging or production.** Waiting for owner approval.
-**Prerequisite:** release 010 is live (011 adds an index on the 010 table `idempotency_keys`).
+**Prerequisite:** release 010 is live (011 adds an index on the 010 table `idempotency_keys`). If 011 is run on a database without 010 it stops with `no such table: main.idempotency_keys` and changes nothing (checked locally).
+**Staging first:** `ops/staging-011.ps1` (checks only by default; `-Execute` releases to staging). It is rehearsed locally by `node test/staging-dryrun.mjs`.
 Order (unchanged): backup → dry run → database migration → verification → Worker → Shopify app.
 Run every command from `delivery-api/`.
 
@@ -36,6 +37,13 @@ Re-running the file is safe. It adds no role, permission or grant.
 
 Existing responses keep every field they had; new fields are added.
 
+**Environment guards** (`src/env-guards.js`):
+- **Client ID:** the Worker reads `SHOPIFY_CLIENT_ID` from its environment for the session-token audience and the token exchange.
+  - It no longer uses a constant in the code.
+  - Production sets the same value (`460e572f…`) in `wrangler.jsonc` and falls back to it, so production behaviour does not change.
+  - On staging (`APP_ENV=staging`), the production client ID is refused.
+- **Scheduled job:** it does nothing on staging. Staging also has no cron trigger.
+
 **Shopify app:** the **existing** app (`shopify.app.toml`, client ID `460e572f…`). This adds:
 - the page `/board` and one sidebar link;
 - My Work tiles and approvals;
@@ -47,11 +55,12 @@ No change to scopes, webhooks, URLs or checkout extensions.
 ## 1. Before starting
 1. `npx wrangler deployments status`: write down the live version. It is the rollback target.
 2. `npm test`: it must print 5 PASS lines.
-3. Confirm 010 is applied:
+3. Confirm 010 is applied and **011 is the only pending migration**:
    ```powershell
    npx wrangler d1 migrations list alreyada-delivery-db --remote
+   npx wrangler d1 execute alreyada-delivery-db --remote --command "SELECT name FROM d1_migrations WHERE name='010_nile_roles_permissions.sql'"
    ```
-   Only `011_…` may be pending.
+   **Stop** if anything other than `011_nile_p1_holidays_approvals.sql` is listed. For example, `alreyada-fulfillment-migration-001.sql` would be pending if it was never recorded. `migrations apply` runs every pending file.
 
 ## 2. Backup (read-only)
 ```powershell
@@ -80,11 +89,13 @@ Run the §5 queries after each step:
 If the duplicate check finds rows, stop. It would mean `idempotency_keys` holds duplicates, and the unique index would fail. It is empty in production today, because nothing wrote to it before P1.
 
 ## 4. Apply to production (needs owner approval)
+Use the official migration workflow. It records 011 in `d1_migrations` by itself.
 ```powershell
-npx wrangler d1 execute alreyada-delivery-db --remote --file migrations/011_nile_p1_holidays_approvals.sql
-npx wrangler d1 execute alreyada-delivery-db --remote --command "INSERT INTO d1_migrations (name) SELECT '011_nile_p1_holidays_approvals.sql' WHERE NOT EXISTS (SELECT 1 FROM d1_migrations WHERE name = '011_nile_p1_holidays_approvals.sql')"
+npx wrangler d1 migrations list alreyada-delivery-db --remote     # again: ONLY 011 may be listed
+npx wrangler d1 migrations apply alreyada-delivery-db --remote    # answer the prompt yourself
 npx wrangler d1 migrations list alreyada-delivery-db --remote     # must say: No migrations to apply
 ```
+Run `apply` only in an interactive terminal. In a non-interactive context, wrangler answers its own "continue?" prompt with yes.
 
 ## 5. Verification queries (before and after)
 ```sql
@@ -163,4 +174,5 @@ npx shopify app deploy --config shopify.app.toml --allow-updates
 - **The manager board** reads up to 2,000 open orders. Search narrows it.
 - **Return requests** show "—" until Phase 3.
 - **Tickets in My Work** show nothing until Phase 2.
+- **Staging client ID:** staging uses the placeholder `staging-placeholder-not-a-shopify-app` until a real staging Shopify app client ID exists. That needs a separate Shopify app, which needs an owner decision. Local Preview and `staging-verify` sign their test tokens for this placeholder.
 - **Not checked yet in real Polaris inside Shopify Admin.** The local check was a bundle build plus a bilingual label check; this was not rendered. Do it on staging Local Preview or right after release (§6).

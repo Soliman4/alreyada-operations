@@ -1,4 +1,5 @@
 import { createEngine, ENGINE_PATHS, testMockBase } from "./engine.js";
+import { shopifyClientId, scheduledAllowed } from "./env-guards.js";
 
 // const corsHeaders = {
 //   "Access-Control-Allow-Origin": "*",
@@ -1016,7 +1017,8 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
-const SHOPIFY_CLIENT_ID = "460e572f3a8fa90fd5a5885e4077c2f5";
+// Shopify client ID: read from the environment (wrangler.jsonc vars) through
+// shopifyClientId(env). Production keeps 460e572f…; staging must use its own.
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data, null, 2), {
@@ -1128,7 +1130,8 @@ async function verifyShopifyToken(request, env) {
     if (claims.nbf && claims.nbf > now) return null;
 
     const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-    if (!audiences.includes(SHOPIFY_CLIENT_ID)) return null;
+    const clientId = shopifyClientId(env);
+    if (!clientId || !audiences.includes(clientId)) return null;
     if (!claims.iss || !claims.dest || !claims.sub) return null;
 
     const issuer = new URL(claims.iss);
@@ -1838,9 +1841,17 @@ async function persistShopifyTokenPair(db, shop, tokenResponse, env) {
   ).run();
 }
 
+// Token exchange and refresh must use this environment's own Shopify app; staging
+// configured with the production client ID gets an error, never a Shopify call.
+function requireShopifyClientId(env) {
+  const id = shopifyClientId(env);
+  if (!id) throw new Error("Shopify client ID is not configured for this environment");
+  return id;
+}
+
 async function exchangeShopifyIdToken(idToken, shop, env) {
   const form = new URLSearchParams({
-    client_id: SHOPIFY_CLIENT_ID,
+    client_id: requireShopifyClientId(env),
     client_secret: env.SHOPIFY_API_SECRET,
     grant_type: TOKEN_EXCHANGE_GRANT,
     subject_token: idToken,
@@ -1886,7 +1897,7 @@ async function captureEmployeeIdentity(request, env, claims, shop) {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
     body: new URLSearchParams({
-      client_id: SHOPIFY_CLIENT_ID,
+      client_id: requireShopifyClientId(env),
       client_secret: env.SHOPIFY_API_SECRET,
       grant_type: TOKEN_EXCHANGE_GRANT,
       subject_token: idToken,
@@ -1952,7 +1963,7 @@ async function refreshShopifyOfflineToken(shop, env) {
   );
 
   const form = new URLSearchParams({
-    client_id: SHOPIFY_CLIENT_ID,
+    client_id: requireShopifyClientId(env),
     client_secret: env.SHOPIFY_API_SECRET,
     grant_type: "refresh_token",
     refresh_token: oldRefreshToken,
@@ -3643,6 +3654,8 @@ const engine = createEngine({
 export default {
   // Cloudflare Cron Trigger: retries live Shopify sync jobs (notes, tags, pickup fulfillment).
   async scheduled(controller, env, ctx) {
+    // Staging never runs scheduled Shopify sync or the order poll (env-guards).
+    if (!scheduledAllowed(env)) return;
     ctx.waitUntil(engine.runScheduled(env).catch(error => {
       console.error("Scheduled sync failed", String(error?.message || error).slice(0, 200));
     }));
