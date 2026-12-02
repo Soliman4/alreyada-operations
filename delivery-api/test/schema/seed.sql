@@ -1,0 +1,21 @@
+-- Local test seed (fake staff and one Alexandria route). Never applied to production.
+INSERT INTO employees (shop_domain, shopify_user_id, display_name, role_id, status) SELECT 'alreyada-checkout-test.myshopify.com','2001','Sales A',id,'active' FROM roles WHERE code='sales';
+INSERT INTO employees (shop_domain, shopify_user_id, display_name, role_id, status) SELECT 'alreyada-checkout-test.myshopify.com','2002','Driver D',id,'active' FROM roles WHERE code='driver';
+INSERT INTO employees (shop_domain, shopify_user_id, display_name, role_id, status) SELECT 'alreyada-checkout-test.myshopify.com','2003','Sales B',id,'active' FROM roles WHERE code='sales';
+INSERT INTO employees (shop_domain, shopify_user_id, display_name, role_id, status) SELECT 'alreyada-checkout-test.myshopify.com','2004','Warehouse W',id,'active' FROM roles WHERE code='warehouse';
+INSERT INTO employees (shop_domain, shopify_user_id, display_name, role_id, status) SELECT 'alreyada-checkout-test.myshopify.com','2005','Branch Alex',id,'active' FROM roles WHERE code='branch_staff';
+INSERT INTO employees (shop_domain, shopify_user_id, display_name, role_id, status) SELECT 'alreyada-checkout-test.myshopify.com','2006','Shipping S',id,'active' FROM roles WHERE code='delivery_manager';
+INSERT INTO employees (shop_domain, shopify_user_id, display_name, role_id, status) SELECT 'alreyada-checkout-test.myshopify.com','2007','Supervisor V',id,'active' FROM roles WHERE code='supervisor';
+INSERT INTO employees (shop_domain, shopify_user_id, display_name, role_id, status) SELECT 'alreyada-checkout-test.myshopify.com','2008','Branch Abbas',id,'active' FROM roles WHERE code='branch_staff';
+INSERT INTO delivery_areas (governorate_id, name_ar, name_en, area_type) SELECT id, 'سموحة', 'Smouha', 'district' FROM governorates WHERE code='alexandria';
+INSERT INTO delivery_routes (shop_domain, code, name_ar, default_capacity, created_by_employee_id) VALUES ('alreyada-checkout-test.myshopify.com','ALEX-20','خط اسكندرية',30,1);
+INSERT INTO delivery_route_days (route_id, weekday, enabled) SELECT id, 0, 1 FROM delivery_routes WHERE code='ALEX-20';
+INSERT INTO delivery_route_days (route_id, weekday, enabled) SELECT id, 1, 0 FROM delivery_routes WHERE code='ALEX-20';
+INSERT INTO delivery_route_days (route_id, weekday, enabled) SELECT id, 2, 1 FROM delivery_routes WHERE code='ALEX-20';
+INSERT INTO delivery_route_days (route_id, weekday, enabled) SELECT id, 3, 0 FROM delivery_routes WHERE code='ALEX-20';
+INSERT INTO delivery_route_days (route_id, weekday, enabled) SELECT id, 4, 1 FROM delivery_routes WHERE code='ALEX-20';
+INSERT INTO delivery_route_days (route_id, weekday, enabled) SELECT id, 5, 0 FROM delivery_routes WHERE code='ALEX-20';
+INSERT INTO delivery_route_days (route_id, weekday, enabled) SELECT id, 6, 1 FROM delivery_routes WHERE code='ALEX-20';
+INSERT INTO delivery_route_slots (route_id, route_day_id, start_time, end_time, capacity_override) SELECT route_id, id, '09:00', '12:00', 1 FROM delivery_route_days;
+INSERT INTO delivery_route_slots (route_id, route_day_id, start_time, end_time, capacity_override) SELECT route_id, id, '13:00', '16:00', 2 FROM delivery_route_days;
+INSERT INTO delivery_route_areas (route_id, area_id, stop_order) SELECT r.id, a.id, 1 FROM delivery_routes r, delivery_areas a;

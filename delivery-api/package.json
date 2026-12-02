@@ -1,0 +1,11 @@
+{
+  "name": "alreyada-delivery-api",
+  "private": true,
+  "description": "Cloudflare Worker backend for the Alreyada / Nile App operations system.",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.166.0"
+  }
+}
