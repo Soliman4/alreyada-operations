@@ -2,6 +2,15 @@
 
 Updated: 2026-11-22. Source of truth: Plan Version 4 (the "Alreyada Operations Design" artifact): three checkout methods on one shared Delivery Management calendar. Earlier states are in git history.
 
+## Nile App (in progress)
+
+Nile App is built **inside this existing Shopify app**. Plan and status: `docs/NILE_APP_AUDIT.md` and `docs/NILE_P1_PLAN.md`.
+
+| Release | Branch | Status |
+|---|---|---|
+| 010: roles, permissions, refused-action log (P0) | `nile-p0` (PR #1) | Staging verified; **waiting for owner approval** (`delivery-api/ops/release-010.md`) |
+| 011: holidays, SLA, approvals, manager board, My Work counts (P1) | `nile-p1-impl` | Built and tested locally (`npm test`, 5 suites); **not on staging or production** (`delivery-api/ops/release-011.md`) |
+
 ## 1. Checklist
 
 | Stage | Status | Notes |
