@@ -11,7 +11,7 @@ import {
   Stack, Row, Spread, End, Columns, Panel, Muted, Strong, P, KeyValue, ChoiceCards, List,
 } from '../ui/kit.jsx';
 import DeliveryPicker from '../ui/DeliveryPicker.jsx';
-import { ConfirmationCard, CancelRiskCard, OpsBadges, journeySteps } from './ConfirmationPanel.jsx';
+import { ConfirmationCard, CancelRiskCard, OpsBadges, JourneyLog, journeySteps } from './ConfirmationPanel.jsx';
 
 const PAID = ['PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'];
 const CALENDAR = ['gdl', 'express'];
@@ -146,6 +146,11 @@ function StatusStrip({ ctx }) {
           {isSupervisor && <Button variant="plain" onClick={() => setAssignOpen(true)}>{assignment ? tr('إعادة تعيين', 'Reassign') : tr('تعيين', 'Assign')}</Button>}
         </Row>
         <Steps steps={type === 'pickup' ? stepsFor(w, type) : (journeySteps(ctx.data.operations) || stepsFor(w, type))} />
+        {ctx.data.operations?.stageEvents?.length > 0 && (
+          <Collapsible title={tr('مسار الطلب ومصدر كل مرحلة', 'Order journey and the source of each stage')} defaultOpen={false}>
+            <JourneyLog ops={ctx.data.operations} />
+          </Collapsible>
+        )}
       </Stack>
       {assignOpen && <AssignModal ctx={ctx} onClose={() => setAssignOpen(false)} />}
     </Card>

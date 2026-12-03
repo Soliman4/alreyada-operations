@@ -18,7 +18,13 @@ export async function sessionToken() {
   return token;
 }
 
-export async function api(path, { method = 'GET', body, query } = {}) {
+// A fresh Idempotency-Key per user action: a retry of the same action (network
+// blip, double tap) is answered from the Worker's stored result, never twice.
+export const newIdempotencyKey = () => {
+  try { return `ui-${crypto.randomUUID()}`; } catch { return `ui-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`; }
+};
+
+export async function api(path, { method = 'GET', body, query, idempotencyKey } = {}) {
   const token = await sessionToken();
   const qs = query ? `?${new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== null && v !== ''))}` : '';
   const response = await fetch(`${WORKER_URL}${path}${qs}`, {
@@ -26,6 +32,7 @@ export async function api(path, { method = 'GET', body, query } = {}) {
     headers: {
       Authorization: `Bearer ${token}`,
       ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -37,7 +44,7 @@ export async function api(path, { method = 'GET', body, query } = {}) {
   return result;
 }
 
-export const post = (path, body) => api(path, { method: 'POST', body });
+export const post = (path, body, opts = {}) => api(path, { method: 'POST', body, ...opts });
 
 // Numeric id <-> Shopify gid for order URLs.
 export const orderGid = id => (String(id).startsWith('gid://') ? String(id) : `gid://shopify/Order/${id}`);

@@ -1,10 +1,11 @@
 // Operations Phase 1 (SOP Part 3 §6 stage 2, §8, §9): order confirmation,
 // SOP stage stepper and the cancellation-risk (Retention) decision.
 import { useState } from 'preact/hooks';
-import { post } from '../lib/api.js';
+import { post, newIdempotencyKey } from '../lib/api.js';
 import {
   tr, formatDate, opsStageLabel, opsStageTone, confirmationLabel, CONFIRM_OUTCOMES, CHECKLIST, MISSING,
   SOURCES, sourceLabel, segmentLabel, isHighValue, slaLabel, slaTone, CHANNELS, TEMPLATES,
+  orderStatusLabel, orderStatusTone, delayText, eventSourceLabel, approvalStatusLabel, approvalStatusTone, checklistLabel,
 } from '../lib/i18n.js';
 import {
   Badge, Alert, Button, Select, TextField, DateTimeField, Checkbox, ChoiceCards, Confirm, Stack, Row, End, Panel, Muted, Strong, P,
@@ -35,6 +36,24 @@ export function journeySteps(ops) {
   return JOURNEY.map(([, ar, en], i) => ({ label: tr(ar, en), state: i < idx ? 'done' : i === idx ? 'current' : 'todo' }));
 }
 
+// Journey history: every stage change with who moved it (employee, Shopify or
+// the system) and when. Read-only.
+export function JourneyLog({ ops }) {
+  const events = ops?.stageEvents || [];
+  if (!events.length) return null;
+  return (
+    <Stack gap="small-200">
+      {events.map((e, i) => (
+        <Row key={i}>
+          <Badge tone={opsStageTone(e.to_stage)}>{opsStageLabel(e.to_stage)}</Badge>
+          <Badge>{eventSourceLabel(e.source)}</Badge>
+          <Muted>{[formatDate(e.created_at), e.actor].filter(Boolean).join(' · ')}</Muted>
+        </Row>
+      ))}
+    </Stack>
+  );
+}
+
 // Badges for the status strip.
 export function OpsBadges({ ops }) {
   if (!ops) return null;
@@ -45,6 +64,8 @@ export function OpsBadges({ ops }) {
       {isHighValue(ops.segment) && <Badge tone="caution">{segmentLabel(ops.segment)}</Badge>}
       {ops.orderSource && <Badge>{sourceLabel(ops.orderSource)}</Badge>}
       {ops.shopifyCancelledAt && <Badge tone="critical">{tr('ملغي في Shopify', 'Cancelled in Shopify')}</Badge>}
+      {ops.orderStatus && ops.orderStatus !== 'open' && <Badge tone={orderStatusTone(ops.orderStatus)}>{orderStatusLabel(ops.orderStatus)}</Badge>}
+      {ops.delay?.delayed && <Badge tone="critical" icon="alert-triangle">{tr('متأخر', 'Delayed')}: {delayText(ops.delay)}</Badge>}
     </>
   );
 }
@@ -92,12 +113,19 @@ export function ConfirmationCard({ ctx }) {
   const [channel, setChannel] = useState(STEP_CHANNEL[nextStep]);
   const [next, setNext] = useState('');
   const [notes, setNotes] = useState('');
+  const [exReason, setExReason] = useState('');
+  const [exKey, setExKey] = useState(newIdempotencyKey);
   if (!ops || !PENDING.includes(ops.confirmation) || ops.cancelRisk?.open || ctx.w?.stage === 'cancelled') return null;
   const can = perms.has('orders.confirm') && (isSupervisor || assignment?.isAssignedToMe);
   const allChecked = Object.values(checks).every(Boolean);
+  const unchecked = Object.keys(checks).filter(k => !checks[k]);
+  const ex = ops.exception;
+  // An approved exception covers exactly the items it lists, once.
+  const exCovers = ex?.status === 'approved' && unchecked.every(k => (ex.items || []).includes(k));
+  const exOpen = ex && ['pending', 'approved'].includes(ex.status);
   const needsNext = (outcome === 'not_reached' && nextStep < 3) || outcome === 'callback';
   const ready = outcome
-    && (outcome !== 'confirmed' || allChecked)
+    && (outcome !== 'confirmed' || allChecked || exCovers)
     && (outcome !== 'data_missing' || missing.length > 0)
     && (outcome !== 'changed_mind' || notes.trim())
     && (!needsNext || next);
@@ -138,6 +166,9 @@ export function ConfirmationCard({ ctx }) {
                   {Object.entries(CHECKLIST).map(([k, [ar, en]]) => (
                     <Checkbox key={k} label={tr(ar, en)} checked={checks[k]} onChange={v => setChecks({ ...checks, [k]: v })} />
                   ))}
+                  {!allChecked && <ExceptionBox ex={ex} exOpen={exOpen} exCovers={exCovers} unchecked={unchecked} reason={exReason} setReason={setExReason}
+                    busy={busy === 'exception'} onRequest={() => run('exception', () => post('/api/approvals', { action: 'request', orderId, items: unchecked, reason: exReason.trim() }, { idempotencyKey: exKey }),
+                      { success: tr('الاستثناء اتبعت للمشرف. الطلب مااتأكدش لسه.', 'Exception sent to the shift manager. The order is not confirmed yet.') }).then(r => { if (r && !r.error) { setExReason(''); setExKey(newIdempotencyKey()); } })} />}
                   <Select label={tr('مصدر الطلب', 'Order source')} value={source} onValue={setSource}
                     options={[{ value: '', label: tr('كما في Shopify', 'As in Shopify') }, ...Object.entries(SOURCES).map(([v, [ar, en]]) => ({ value: v, label: tr(ar, en) }))]} />
                 </Stack>
@@ -186,6 +217,28 @@ export function ConfirmationCard({ ctx }) {
         )}
       </Stack>
     </s-section>
+  );
+}
+
+// Confirmation exception (Nile P1): when checklist items cannot be verified, the
+// agent asks a team leader. The approver is never the requester (server rule).
+function ExceptionBox({ ex, exOpen, exCovers, unchecked, reason, setReason, busy, onRequest }) {
+  if (exCovers) return <Alert tone="success">{tr('فيه استثناء متوافق عليه للبنود دي. تقدر تأكد الطلب.', 'An approved exception covers these items. You can confirm the order.')}</Alert>;
+  if (ex?.status === 'pending') {
+    return <Alert tone="info" title={approvalStatusLabel('pending')}>{tr('طلب الاستثناء عند المشرف', 'The exception request is with the shift manager')}: {(ex.items || []).map(checklistLabel).join(tr('، ', ', '))}</Alert>;
+  }
+  return (
+    <Stack gap="small-200">
+      {ex && !exOpen && <Row><Badge tone={approvalStatusTone(ex.status)}>{approvalStatusLabel(ex.status)}</Badge>{ex.decision_note ? <Muted>{ex.decision_note}</Muted> : null}</Row>}
+      {ex?.status === 'approved' && !exCovers && <Alert tone="warning">{tr('الاستثناء المتوافق عليه مايغطيش كل البنود الناقصة.', 'The approved exception does not cover every missing item.')}</Alert>}
+      <Muted>{tr('مش قادر تتأكد من', 'Cannot verify')}: {unchecked.map(checklistLabel).join(tr('، ', ', '))}. {tr('اطلب استثناء من المشرف، أو كمّل مع العميل.', 'Ask the shift manager for an exception, or complete it with the customer.')}</Muted>
+      {!exOpen && (
+        <>
+          <TextField multiline label={tr('سبب الاستثناء (مطلوب)', 'Reason for the exception (required)')} value={reason} onValue={setReason} maxLength={1000} />
+          <End><Button disabled={reason.trim().length < 3} busy={busy} onClick={onRequest}>{tr('اطلب استثناء', 'Request exception')}</Button></End>
+        </>
+      )}
+    </Stack>
   );
 }
 

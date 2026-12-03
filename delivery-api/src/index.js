@@ -1,4 +1,5 @@
 import { createEngine, ENGINE_PATHS, testMockBase } from "./engine.js";
+import { shopifyClientId, scheduledAllowed } from "./env-guards.js";
 
 // const corsHeaders = {
 //   "Access-Control-Allow-Origin": "*",
@@ -1016,7 +1017,8 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
-const SHOPIFY_CLIENT_ID = "460e572f3a8fa90fd5a5885e4077c2f5";
+// Shopify client ID: read from the environment (wrangler.jsonc vars) through
+// shopifyClientId(env). Production keeps 460e572f…; staging must use its own.
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data, null, 2), {
@@ -1128,7 +1130,8 @@ async function verifyShopifyToken(request, env) {
     if (claims.nbf && claims.nbf > now) return null;
 
     const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-    if (!audiences.includes(SHOPIFY_CLIENT_ID)) return null;
+    const clientId = shopifyClientId(env);
+    if (!clientId || !audiences.includes(clientId)) return null;
     if (!claims.iss || !claims.dest || !claims.sub) return null;
 
     const issuer = new URL(claims.iss);
@@ -1248,17 +1251,12 @@ async function requirePermission(request, env, permissionCode) {
 
   if (!allowed) {
     // Server rule 8: every refused action is logged with its actor.
-    try {
-      const url = new URL(request.url);
-      await logActivity(env.DB, {
-        shop: auth.employee.shop_domain,
-        actorId: auth.employee.id,
-        action: "permission.rejected",
-        entityType: "permission",
-        entityId: permissionCode,
-        metadata: { method: request.method, path: url.pathname },
-      });
-    } catch { /* logging must never change the response */ }
+    const url = new URL(request.url);
+    await logRefusal(env.DB, auth, {
+      entityType: "permission",
+      entityId: permissionCode,
+      metadata: { method: request.method, path: url.pathname },
+    });
     return {
       response: json({
         success: false,
@@ -1295,6 +1293,48 @@ async function requireActiveEmployee(request, env) {
   }
 
   return auth;
+}
+
+// Refused-action log (server rule 8), with P0 audit findings 2 and 3:
+// - one row per distinct refusal (actor + what was refused + path + reason);
+// - the same refusal repeated within REFUSAL_WINDOW_SECONDS (a UI retry loop)
+//   increments "repeats" on the existing row instead of adding rows;
+// - logging never changes the response.
+const REFUSAL_WINDOW_SECONDS = 60;
+async function logRefusal(db, auth, { entityType, entityId, metadata = {} }) {
+  try {
+    const shop = auth.employee.shop_domain;
+    const actorId = auth.employee.id;
+    const recent = await db.prepare(`
+      SELECT id FROM activity_logs
+      WHERE actor_employee_id = ? AND action = 'permission.rejected'
+        AND created_at >= datetime('now', ?)
+        AND shop_domain = ? AND COALESCE(entity_type, '') = ? AND COALESCE(entity_id, '') = ?
+        AND COALESCE(json_extract(metadata_json, '$.path'), '') = ?
+        AND COALESCE(json_extract(metadata_json, '$.method'), '') = ?
+        AND COALESCE(json_extract(metadata_json, '$.reason'), '') = ?
+      ORDER BY id DESC LIMIT 1
+    `).bind(
+      actorId, `-${REFUSAL_WINDOW_SECONDS} seconds`, shop, entityType || "", String(entityId ?? ""),
+      String(metadata.path || ""), String(metadata.method || ""), String(metadata.reason || "")
+    ).first();
+    if (recent) {
+      await db.prepare(`
+        UPDATE activity_logs
+        SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.repeats',
+              COALESCE(json_extract(metadata_json, '$.repeats'), 0) + 1,
+              '$.last_repeat_at', datetime('now'))
+        WHERE id = ?
+      `).bind(recent.id).run();
+      return "repeat";
+    }
+    await logActivity(db, {
+      shop, actorId, action: "permission.rejected", entityType, entityId, metadata,
+    });
+    return "logged";
+  } catch {
+    return "skipped";
+  }
 }
 
 async function logActivity(db, {
@@ -1801,9 +1841,17 @@ async function persistShopifyTokenPair(db, shop, tokenResponse, env) {
   ).run();
 }
 
+// Token exchange and refresh must use this environment's own Shopify app; staging
+// configured with the production client ID gets an error, never a Shopify call.
+function requireShopifyClientId(env) {
+  const id = shopifyClientId(env);
+  if (!id) throw new Error("Shopify client ID is not configured for this environment");
+  return id;
+}
+
 async function exchangeShopifyIdToken(idToken, shop, env) {
   const form = new URLSearchParams({
-    client_id: SHOPIFY_CLIENT_ID,
+    client_id: requireShopifyClientId(env),
     client_secret: env.SHOPIFY_API_SECRET,
     grant_type: TOKEN_EXCHANGE_GRANT,
     subject_token: idToken,
@@ -1849,7 +1897,7 @@ async function captureEmployeeIdentity(request, env, claims, shop) {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
     body: new URLSearchParams({
-      client_id: SHOPIFY_CLIENT_ID,
+      client_id: requireShopifyClientId(env),
       client_secret: env.SHOPIFY_API_SECRET,
       grant_type: TOKEN_EXCHANGE_GRANT,
       subject_token: idToken,
@@ -1915,7 +1963,7 @@ async function refreshShopifyOfflineToken(shop, env) {
   );
 
   const form = new URLSearchParams({
-    client_id: SHOPIFY_CLIENT_ID,
+    client_id: requireShopifyClientId(env),
     client_secret: env.SHOPIFY_API_SECRET,
     grant_type: "refresh_token",
     refresh_token: oldRefreshToken,
@@ -2488,6 +2536,12 @@ async function handleOrderAssignment(request, env, auth, action) {
 async function requirePermissionFromAuth(env, auth, permissionCode) {
   const allowed = await hasPermission(env.DB, auth.employee.id, permissionCode);
   if (allowed) return null;
+  // P0 audit: refusals checked inside handlers are logged too.
+  await logRefusal(env.DB, auth, {
+    entityType: "permission",
+    entityId: permissionCode,
+    metadata: { via: "handler" },
+  });
 
   return json({
     success: false,
@@ -3600,6 +3654,8 @@ const engine = createEngine({
 export default {
   // Cloudflare Cron Trigger: retries live Shopify sync jobs (notes, tags, pickup fulfillment).
   async scheduled(controller, env, ctx) {
+    // Staging never runs scheduled Shopify sync or the order poll (env-guards).
+    if (!scheduledAllowed(env)) return;
     ctx.waitUntil(engine.runScheduled(env).catch(error => {
       console.error("Scheduled sync failed", String(error?.message || error).slice(0, 200));
     }));
@@ -3621,7 +3677,19 @@ export default {
       try {
         const auth = await requireActiveEmployee(request, env);
         if (auth.response) return auth.response;
-        return await engine.handle(request, env, auth, path, url);
+        const response = await engine.handle(request, env, auth, path, url);
+        // P0 audit finding 3: refusals decided inside engine.js (permission,
+        // ownership and branch checks) are logged like every other refusal.
+        if (response.status === 403) {
+          let reason = "";
+          try { reason = String((await response.clone().json())?.error || "").slice(0, 200); } catch { /* not JSON */ }
+          await logRefusal(env.DB, auth, {
+            entityType: "route",
+            entityId: path,
+            metadata: { method: request.method, path, reason },
+          });
+        }
+        return response;
       } catch (error) {
         console.error("Engine API error:", path, String(error?.message || error).slice(0, 300));
         if (error?.code === "scope_missing") {

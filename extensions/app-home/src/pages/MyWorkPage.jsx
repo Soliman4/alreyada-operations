@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso';
 import { api, loadMe, orderNumericId } from '../lib/api.js';
-import { tr, ltr, formatDate, formatDay, typeLabel, nextStep, roleLabel, confirmationLabel, segmentLabel, isHighValue, slaLabel, slaTone } from '../lib/i18n.js';
+import { tr, ltr, formatDate, formatDay, typeLabel, nextStep, roleLabel, confirmationLabel, segmentLabel, isHighValue, slaLabel, slaTone, delayText } from '../lib/i18n.js';
+import ApprovalsCard from './ApprovalsCard.jsx';
 import { Page, Card, Button, Badge, Alert, Metric, Empty, Skeleton, Tiles, List, ListItem, Stack, Spread, Muted, Strong } from '../ui/kit.jsx';
 
 // Queue definitions: title, explanation, and which Orders view shows all of it.
@@ -76,6 +77,20 @@ export default function MyWorkPage() {
       {emp && emp.status !== 'active' && <Alert tone="warning" title={tr('الحساب بانتظار التفعيل', 'Account pending activation')}>{tr('اطلب من المدير تفعيل حسابك وتحديد دورك.', 'Ask an admin to activate your account and set your role.')}</Alert>}
       {emp && emp.status === 'active' && !perms.includes('orders.view') && <Alert tone="info">{tr('دورك لا يستخدم هذا التطبيق. السائقون يعملون في Shipday.', 'Your role does not use this app. Drivers work in Shipday.')}</Alert>}
 
+      {data?.summary && (
+        <Tiles wide={5}>
+          <Metric value={data.summary.assigned} label={tr('طلبات معايا', 'Assigned to me')} />
+          <Metric value={data.summary.overdue} label={tr('متأخر ويحتاج تدخل', 'Overdue')} tone="alert" />
+          <Metric value={data.summary.dueSoon} label={tr('مهلته قربت', 'Due soon')} tone="alert" />
+          <Metric value={data.summary.highPriority} label={tr('أولوية عالية', 'High priority')} />
+          <Metric value={data.summary.pendingApprovals} label={data.summary.pendingApprovalsScope === 'to_decide' ? tr('موافقات مستنياك', 'Approvals to decide') : tr('طلباتي المستنية موافقة', 'My requests awaiting approval')} />
+        </Tiles>
+      )}
+
+      {(perms.includes('approvals.decide') || perms.includes('orders.confirm')) && emp?.status === 'active' && (
+        <ApprovalsCard canDecide={perms.includes('approvals.decide')} onChange={load} />
+      )}
+
       {metrics.length > 0 && (
         <Tiles>
           {metrics.map(([key, ar, en, tone]) => (
@@ -112,6 +127,7 @@ export default function MyWorkPage() {
                     {item.fulfillment_type ? <Badge tone="info">{typeLabel(item.fulfillment_type)}</Badge> : item.suggested_type ? <Badge>{typeLabel(item.suggested_type)}</Badge> : null}
                     {item.sla && ['pending', 'data_missing'].includes(item.confirmation) && item.sla.state !== 'done' && section.key.startsWith('confirm') && <Badge tone={slaTone(item.sla.state)}>{slaLabel(item.sla.state)}</Badge>}
                     {isHighValue(item.order_value_segment) && <Badge tone="caution">{segmentLabel(item.order_value_segment)}</Badge>}
+                    {item.delay?.delayed && <Badge tone="critical" icon="alert-triangle">{delayText(item.delay)}</Badge>}
                   </>}
                   meta={[
                     section.key === 'warehouse_stock' ? `${tr('طلب جديد', 'New order')} · ${formatDate(item.updated_at)}`
