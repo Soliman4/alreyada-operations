@@ -1,0 +1,33 @@
+# Nile App — DEVELOPMENT PREVIEW app (development store only, demo data only).
+#
+# This is a NEW, separate Shopify app. It is NOT the production app in
+# shopify.app.toml (Alreyada Operations / alreyada-checkout-app) and shares none of
+# its credentials. Always pass --config nile-preview, e.g.
+#   shopify app dev --config nile-preview --store <your-dev-store>.myshopify.com
+# Never run `shopify app deploy` without --config, and never `shopify app config use`.
+# Setup steps: docs/NILE_PREVIEW_ENVIRONMENTS.md
+
+# Replace with the client ID of the new "Nile App" from the Dev Dashboard.
+# delivery-api/test/preview-guards.test.mjs refuses the production client ID here.
+client_id = "REPLACE_WITH_NEW_NILE_APP_CLIENT_ID"
+name = "Nile App"
+application_url = "https://shopify.dev/apps/default-app-home"
+embedded = true
+
+# Only the App Home extension. The checkout, cart-validation, discount and price
+# extensions belong to the production app and are not part of this preview.
+extension_directories = [ "extensions/app-home" ]
+
+[build]
+automatically_update_urls_on_dev = true
+
+[webhooks]
+api_version = "2026-07"
+# No webhook subscriptions: the preview never calls the production Worker.
+
+[access_scopes]
+# No Admin API scopes: the preview reads demo data from the mock preview backend.
+scopes = ""
+
+[auth]
+redirect_urls = [ "https://shopify.dev/apps/default-app-home/api/auth" ]

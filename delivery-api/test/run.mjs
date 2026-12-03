@@ -2,16 +2,16 @@
 // the real Worker on :8799 (wrangler dev --local), then every suite in order.
 // Local only: it never reads or writes production.
 //   npm test                 all suites
-//   npm test -- phase1       one suite (acceptance | enhancements | phase1 | nile010 | nile011 | env-guards)
+//   npm test -- phase1       one suite (acceptance | enhancements | phase1 | nile010 | nile011 | env-guards | preview-guards)
 import { spawn, execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const API_DIR = path.join(TEST_DIR, "..");
 const WRANGLER = path.join(API_DIR, "node_modules", "wrangler", "bin", "wrangler.js");
-const SUITES = ["acceptance", "enhancements", "phase1", "nile010", "nile011", "env-guards"];
+const SUITES = ["acceptance", "enhancements", "phase1", "nile010", "nile011", "env-guards", "preview-guards"];
 const only = process.argv.slice(2).filter(a => SUITES.includes(a));
 const state = path.join(".state", `run-${Date.now()}`);
 
@@ -80,7 +80,7 @@ if (!(await waitFor("http://127.0.0.1:8798/__stock", "POST")) || !(await waitFor
 const results = [];
 for (const suite of only.length ? only : SUITES) {
   const r = await new Promise(resolve => {
-    const p = spawn(process.execPath, [path.join(TEST_DIR, `${suite}.test.mjs`)], { cwd: TEST_DIR, env: { ...process.env, STATE: state }, stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn(process.execPath, ["--import", pathToFileURL(path.join(TEST_DIR, "fetch-retry.mjs")).href, path.join(TEST_DIR, `${suite}.test.mjs`)], { cwd: TEST_DIR, env: { ...process.env, STATE: state }, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     p.stdout.on("data", d => { out += d; });
     p.stderr.on("data", d => { out += d; });

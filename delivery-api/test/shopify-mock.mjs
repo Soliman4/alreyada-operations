@@ -162,4 +162,8 @@ const server = http.createServer((req, res) => {
     }
   });
 });
+// Local test mock only: keep idle connections open for longer than any pause in the
+// suites (they block the event loop with synchronous wrangler calls), so the client never
+// reuses a socket this server has just closed ("other side closed").
+server.keepAliveTimeout = 120000;
 server.listen(8798, "127.0.0.1", () => console.log("shopify mock on 8798"));

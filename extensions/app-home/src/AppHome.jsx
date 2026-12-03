@@ -9,6 +9,7 @@ import DeliveryPage from './pages/DeliveryPage.jsx';
 import EmployeePage from './pages/EmployeePage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
 import NotFoundPage from './pages/NotFoundPage.jsx';
+import PreviewBar from './ui/PreviewBar.jsx';
 import { applyDirection } from './lib/i18n.js';
 
 export default async () => {
@@ -28,6 +29,7 @@ function App() {
         <s-link href="/employees">الفريق · Team</s-link>
         <s-link href="/settings">الإعدادات · Settings</s-link>
       </s-app-nav>
+      <PreviewBar />
       <ErrorBoundary>
         <Router>
           <Route path="/" component={MyWorkPage} />

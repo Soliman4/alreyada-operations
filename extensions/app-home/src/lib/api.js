@@ -1,7 +1,28 @@
 // Shared Worker API client. Every request carries a fresh Shopify session token.
-// The local preview harness sets globalThis.__ALREYADA_API__; production never does.
-export const WORKER_URL = (typeof globalThis !== 'undefined' && globalThis.__ALREYADA_API__) ||
-  'https://alreyada-delivery-api.alreadydeliveryeg.workers.dev';
+// The backend is chosen per request by backend.js (fail closed): the production Worker
+// only for the production app's tokens; a preview app gets the mock preview backend or
+// nothing. A local harness sets globalThis.__ALREYADA_API__; production never does.
+import { selectBackend, tokenAudience } from './backend.js';
+import { NILE_PREVIEW_API } from './preview-backend.js';
+
+export function backendFor(token) {
+  return selectBackend({
+    override: typeof globalThis !== 'undefined' ? globalThis.__ALREYADA_API__ : undefined,
+    audience: tokenAudience(token),
+    previewUrl: NILE_PREVIEW_API,
+  });
+}
+
+// For the preview banner: which backend this session uses (no request is made).
+export async function backendInfo() {
+  return backendFor(await sessionToken());
+}
+
+function backendUrl(token) {
+  const b = backendFor(token);
+  if (!b.url) throw new ApiError(b.error, 0, { code: 'preview_backend_not_configured' });
+  return b.url;
+}
 
 export class ApiError extends Error {
   constructor(message, status, body) {
@@ -27,7 +48,7 @@ export const newIdempotencyKey = () => {
 export async function api(path, { method = 'GET', body, query, idempotencyKey } = {}) {
   const token = await sessionToken();
   const qs = query ? `?${new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== null && v !== ''))}` : '';
-  const response = await fetch(`${WORKER_URL}${path}${qs}`, {
+  const response = await fetch(`${backendUrl(token)}${path}${qs}`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -68,8 +89,9 @@ export function loadMe(force = false) {
     mePromise = (async () => {
       const token = await sessionToken();
       // Keep the offline token fresh and capture the employee's name (never blocks).
+      const base = backendUrl(token);
       try {
-        await fetch(`${WORKER_URL}/api/auth/token-exchange`, {
+        await fetch(`${base}/api/auth/token-exchange`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         });
