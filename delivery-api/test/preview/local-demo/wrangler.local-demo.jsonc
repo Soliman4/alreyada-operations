@@ -1,0 +1,13 @@
+// LOCAL DEMO preview only (server.mjs). Never deployed: there is no account_id, the
+// database is a throwaway local file, and there is no cron. Shopify calls go to the
+// local mock (ALLOW_TEST_MOCK + TEST_SHOPIFY_MOCK_URL, set by server.mjs).
+{
+  "name": "nile-local-demo",
+  "main": "../../../src/index.js",
+  "compatibility_date": "2026-11-04",
+  "vars": { "SHOPIFY_CLIENT_ID": "nile-local-demo", "APP_ENV": "local-demo" },
+  "triggers": { "crons": [] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "nile-local-demo-db", "database_id": "33333333-3333-3333-3333-333333333333" }
+  ]
+}
