@@ -1,0 +1,26 @@
+# Nile App: M0 iframe spike ONLY. A NEW app, separate from Alreyada Operations.
+# Never put the client ID of alreyada-checkout-app (460e572f…) here.
+# Replace the placeholder with the Client ID of the new "Nile App" from the Dev Dashboard.
+# Used only with:  shopify app dev --config nile-m0 --store <your-dev-store>.myshopify.com
+# Do NOT run `shopify app deploy` with this file.
+client_id = "REPLACE_WITH_NEW_NILE_APP_CLIENT_ID"
+name = "Nile App"
+# Placeholder; `shopify app dev` replaces it with its temporary tunnel address while it runs.
+application_url = "https://example.com"
+embedded = true
+web_directories = ["nile-m0"]
+extension_directories = ["nile-m0/extensions"]
+
+[build]
+automatically_update_urls_on_dev = true
+
+[access_scopes]
+# No Admin API access: M0 reads no store data (synthetic data only).
+scopes = ""
+
+[auth]
+redirect_urls = [ "https://example.com/auth/callback" ]
+
+[webhooks]
+api_version = "2026-07"
+# No webhook subscriptions.

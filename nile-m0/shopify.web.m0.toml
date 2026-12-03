@@ -1,0 +1,11 @@
+# Nile App M0: TEMPLATE for the embedded App Home (iframe) web process.
+# It is deliberately NOT named shopify.web.toml: the Shopify CLI discovers every
+# shopify.web.toml in the repository for app configs without `web_directories`, which
+# includes the production shopify.app.toml. nile-m0/dev.mjs copies this file to
+# nile-m0/shopify.web.toml only while M0 runs, and deletes it when you stop.
+# The CLI sets SHOPIFY_API_KEY, SHOPIFY_API_SECRET and PORT for this process.
+name = "nile-m0"
+roles = ["frontend", "backend"]
+
+[commands]
+dev = "node server.mjs"

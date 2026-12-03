@@ -1,0 +1,5 @@
+# Nile App M0: local-only files
+.state/
+.wrangler/
+# created by dev.mjs only while M0 runs (see shopify.web.m0.toml)
+shopify.web.toml

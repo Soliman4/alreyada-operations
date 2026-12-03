@@ -1,0 +1,14 @@
+// Nile App M0 only. Runs the EXISTING Worker code (delivery-api/src) locally with
+// `wrangler dev --local`, started by nile-m0/server.mjs. Never deployed: no account_id,
+// no routes, no cron, and the database is a throwaway local file built from the migrations.
+// SHOPIFY_CLIENT_ID / SHOPIFY_API_SECRET are passed at start-up (the new Nile App's own).
+{
+  "name": "nile-m0-local",
+  "main": "../delivery-api/src/index.js",
+  "compatibility_date": "2026-11-04",
+  "vars": { "SHOPIFY_CLIENT_ID": "nile-m0-unset", "APP_ENV": "nile-m0-local" },
+  "triggers": { "crons": [] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "nile-m0-local-db", "database_id": "44444444-4444-4444-4444-444444444444" }
+  ]
+}
