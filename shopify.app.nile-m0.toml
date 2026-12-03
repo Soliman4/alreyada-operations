@@ -3,7 +3,7 @@
 # Replace the placeholder with the Client ID of the new "Nile App" from the Dev Dashboard.
 # Used only with:  shopify app dev --config nile-m0 --store <your-dev-store>.myshopify.com
 # Do NOT run `shopify app deploy` with this file.
-client_id = "REPLACE_WITH_NEW_NILE_APP_CLIENT_ID"
+client_id = "802081b182c13890546652330e8843c6"
 name = "Nile App"
 # Placeholder; `shopify app dev` replaces it with its temporary tunnel address while it runs.
 application_url = "https://example.com"
